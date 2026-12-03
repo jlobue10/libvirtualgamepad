@@ -4,7 +4,9 @@
 Tests scheduling/lifetime logic, not WDK compatibility or real timer precision:
 the tick, arming, the take-time clock stamp (mark_sc26_report_taken), the
 sequence numbering, pump_report_locked and submit_taken run as written in
-driver.cpp against a pump fake with the production take order.
+driver.cpp against a pump fake with the production take order. That includes
+the pacing of state reports: while the worker runs, only the tick sends them
+(sc26_holds_state), so a client's packet timing never reaches the wire.
 Pass --baseline to compare against the checked-out commit before local edits.
 """
 import pathlib
@@ -65,24 +67,33 @@ namespace driver {
  void sc26_tick(sc26_state*, uint64_t){} int encode_sc26_input(int state,sc26_state*){return state;}
  sc26_battery_report encode_sc26_battery(const sc26_state&){return {7};}
  constexpr std::uint8_t k_sc26_input_report_id=0x42; constexpr std::uint8_t k_sc26_battery_report_id=0x43;
- // The production pump's contract: asides are taken before the latest
- // continuous snapshot, a take clears readiness, nothing is taken while VHF
- // has no read pending.
- struct fake_pump {bool ready_=false; /* like production reset(): VHF grants the first submission too */ bool have_latest=false; report_buffer latest{}; report_buffer asides[8]{}; int aside_count=0;
+ // sc26_usb.h pins the real offset (offsetof(input_report, imu_timestamp) == 30).
+ constexpr std::size_t k_sc26_timestamp_offset=30;
+ // The production pump's contract: transitions and asides are taken in the
+ // order queued and before the latest continuous snapshot, a transition
+ // supersedes a waiting snapshot, a take clears readiness, nothing is taken
+ // while VHF has no read pending, and take_unless leaves a report with the
+ // held id (and what is queued behind it) where it is.
+ struct fake_pump {bool ready_=false; /* like production reset(): VHF grants the first submission too */ bool have_latest=false; report_buffer latest{}; report_buffer ordered[8]{}; int ordered_count=0;
   bool ready() const {return ready_;} void set_ready(){ready_=true;}
   bool enqueue(const void* d,ULONG len,UCHAR id,report_kind k){report_buffer b{};assert(len<=sizeof(b.data));memcpy(b.data,d,len);b.length=len;b.report_id=id;
-   if(k==report_kind::aside){assert(aside_count<8);asides[aside_count++]=b;if(id==k_sc26_battery_report_id)++batteries_enqueued;}
+   if(k==report_kind::aside){assert(ordered_count<8);ordered[ordered_count++]=b;if(id==k_sc26_battery_report_id)++batteries_enqueued;}
+   else if(k==report_kind::transition){assert(ordered_count<8);have_latest=false;ordered[ordered_count++]=b;if(id==k_sc26_input_report_id)++states_enqueued;}
    else{latest=b;have_latest=true;if(id==k_sc26_input_report_id)++states_enqueued;}return true;}
   report_buffer in_flight_{};
   // Like the production pump: the taken report lives in pump-owned storage VHF may read after submit.
   report_buffer* take(){if(!ready_)return nullptr;
-   if(aside_count){in_flight_=asides[0];for(int i=1;i<aside_count;++i)asides[i-1]=asides[i];--aside_count;ready_=false;return &in_flight_;}
-   if(have_latest){in_flight_=latest;have_latest=false;ready_=false;return &in_flight_;}return nullptr;}};
+   if(ordered_count){in_flight_=ordered[0];for(int i=1;i<ordered_count;++i)ordered[i-1]=ordered[i];--ordered_count;ready_=false;return &in_flight_;}
+   if(have_latest){in_flight_=latest;have_latest=false;ready_=false;return &in_flight_;}return nullptr;}
+  report_buffer* take_unless(std::uint8_t held){if(!ready_)return nullptr;
+   const report_buffer* next=ordered_count?&ordered[0]:have_latest?&latest:nullptr;
+   if(next==nullptr||next->report_id==held)return nullptr;
+   return take();}};
 }}
 enum class slot_state{empty,starting,active,stopping};
 struct device_context;
 struct controller_slot {device_context* parent=nullptr; slot_state state=slot_state::active; int selected_profile=1;
- bool have_last_input=true; VHFHANDLE vhf=(void*)1; int last_input=42; std::uint8_t sc26_wire_sequence=0;
+ bool have_last_input=true; VHFHANDLE vhf=(void*)1; int last_input=42; std::uint8_t sc26_wire_sequence=0; bool sc26_report_owed=false;
  lvg::driver::fake_pump pump; lvg::driver::sc26_state sc26; int submits_in_flight=0; HID_XFER_PACKET read_transfer{};
  lvg::driver::ds4_state ds4; lvg::driver::ds5_state ds5; lvg::driver::switch_state switch_pro;};
 struct device_context {controller_slot controllers[2]; bool stopping=false,powered=true,sc26_timer_running=true,sc26_timer_parked=false;
@@ -147,6 +158,7 @@ int main(){int failures=0;
  clock_us=20000;c.controllers[0].pump.ready_=false;c.controllers[0].sc26.last_report_us=0;c.controllers[1].sc26.last_report_us=20000;
  submitted=0;batteries_enqueued=0;sc26_keepalive_tick(&c);
  check(submitted==0 && timer_due==-40000,"a slot without a pending VHF read is skipped and the timer idles at the tick");
+ check(c.controllers[0].sc26_report_owed && !c.controllers[1].sc26_report_owed,"the skipped slot's due state report is owed, the fresh slot's is not");
  check(batteries_enqueued==0,"battery is not repeated inside its period");
  clock_us=8000+k_sc26_battery_period_us;c.controllers[1].sc26.last_report_us=clock_us;submitted=0;sc26_keepalive_tick(&c);
  check(batteries_enqueued==1 && submitted==1 && last_submitted_id==lvg::driver::k_sc26_battery_report_id,
@@ -161,14 +173,18 @@ int main(){int failures=0;
  // Input path: a snapshot queued while VHF has no read pending is not stamped;
  // the stamp lands when the readiness callback takes it.
  {auto& s=c.controllers[0];s.pump.ready_=false;s.sc26.last_report_us=1;s.sc26_wire_sequence=9;int report=42;
+  s.sc26_report_owed=false; // the skipped tick above left one owed; this block is about the paced case
   lvg::driver::report_buffer next{};bool have=false;VHFHANDLE vhf=nullptr;clock_us=50000;arms=0;
   lock_context(&c);auto st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
   check(NT_SUCCESS(st) && !have && s.sc26.last_report_us==1 && arms==0 && s.submits_in_flight==0,
         "a state report queued without a pending read is neither stamped nor armed");
   clock_us=52000;s.pump.set_ready();
   lock_context(&c);st=pump_report_locked(&c,s,nullptr,0,lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
+  check(NT_SUCCESS(st) && !have && s.pump.ready() && s.sc26.last_report_us==1 && s.submits_in_flight==0 && arms==0,
+        "with the worker running a waiting state snapshot is left for the tick, readiness kept");
+  lock_context(&c);st=pump_report_locked(&c,s,nullptr,0,lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,true,true);unlock_context(&c);
   check(NT_SUCCESS(st) && have && vhf==s.vhf && s.submits_in_flight==1 && next.data[1]==9 && s.sc26_wire_sequence==10,
-        "the readiness callback takes the waiting snapshot with the handle, the in-flight count and the sequence");
+        "the take with a state report due gets the waiting snapshot with the handle, the in-flight count and the sequence");
   check(s.pump.in_flight_.data[1]==9,"the sequence is stamped on the pump-owned buffer VHF reads, not only the bookkeeping copy");
   check(s.sc26.last_report_us==52000 && arms==1,"the keep-alive clock is stamped at take time and the timer re-armed");
   submitted=0;check(NT_SUCCESS(submit_taken(&c,s,next,vhf)) && submitted==1 && last_submitted_id==lvg::driver::k_sc26_input_report_id && s.submits_in_flight==0
@@ -176,12 +192,12 @@ int main(){int failures=0;
         "submit_taken hands the taken report to VHF and releases the in-flight count");
   // The tick's rearm=false path leaves arming to the tick itself.
   s.pump.set_ready();arms=0;clock_us=60000;
-  lock_context(&c);st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false);unlock_context(&c);
+  lock_context(&c);st=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false,true);unlock_context(&c);
   check(have && s.sc26.last_report_us==60000 && arms==0,"rearm=false stamps the clock but leaves the timer to the caller");
   std::ignore=submit_taken(&c,s,next,vhf);
   // A failed submit while the worker is parked is the only chance to arm again.
   s.pump.set_ready();
-  lock_context(&c);std::ignore=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false);unlock_context(&c);
+  lock_context(&c);std::ignore=pump_report_locked(&c,s,&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,false,true);unlock_context(&c);
   c.sc26_timer_parked=true;vhf_submit_status=-5;arms=0;
   check(!NT_SUCCESS(submit_taken(&c,s,next,vhf)) && !s.pump.ready() && s.submits_in_flight==0 && arms==0,
         "a failed submit leaves readiness and the parked keep-alive to VHF's callback");
@@ -204,7 +220,7 @@ int main(){int failures=0;
   // Admission is the production gate: a Starting slot with a published handle is served
   // (VHF asks for reports from inside VhfStart), a draining or detached one is not.
   int report2=44;lvg::driver::report_buffer next{};bool have=false;VHFHANDLE vhf=nullptr;
-  s.state=slot_state::starting;lock_context(&c);auto st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
+  s.state=slot_state::starting;lock_context(&c);auto st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf,true,true);unlock_context(&c);
   check(NT_SUCCESS(st) && have && s.submits_in_flight==1,"a starting slot with a published handle already serves the pump");
   std::ignore=submit_taken(&c,s,next,vhf);s.pump.set_ready();
   s.state=slot_state::stopping;lock_context(&c);st=pump_report_locked(&c,s,&report2,sizeof(report2),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous,&next,&have,&vhf);unlock_context(&c);
@@ -212,6 +228,99 @@ int main(){int failures=0;
   s.state=slot_state::active;auto handle=s.vhf;s.vhf=nullptr;submitted=0;evt_vhf_ready_for_next_report(&s);
   check(submitted==0 && s.pump.ready(),"readiness on a detached slot neither takes nor touches readiness");
   s.vhf=handle;s.pump.ready_=true;}
+ {// State reports leave on the tick only. A client's packets arrive in bursts and gaps; a
+  // report per packet handed Steam those intervals (a trackpad step 0.3 ms after the last
+  // report reads as a flick), so with the worker running an update is queued, not sent.
+  using lvg::driver::report_kind; const UCHAR state_id=lvg::driver::k_sc26_input_report_id, battery_id=lvg::driver::k_sc26_battery_report_id;
+  device_context p; auto& s=p.controllers[0]; p.controllers[1].state=slot_state::empty;
+  lvg::driver::report_buffer next{};bool have=false;VHFHANDLE vhf=nullptr;
+  auto queue=[&](int value,report_kind kind,UCHAR id){lock_context(&p);auto st=pump_report_locked(&p,s,&value,sizeof(value),id,kind,&next,&have,&vhf);unlock_context(&p);
+   if(NT_SUCCESS(st)&&have)std::ignore=submit_taken(&p,s,next,vhf);
+   return NT_SUCCESS(st)&&have;};
+  auto first_int=[](const lvg::driver::report_buffer& b){return (int)b.data[0];};
+  s.pump.set_ready();clock_us=10100000;s.sc26.last_report_us=10100000;submitted=0;arms=0;s.sc26.last_battery_us=10100000;
+  check(!queue(1,report_kind::continuous,state_id) && submitted==0 && s.pump.ready() && s.sc26.last_report_us==10100000 && arms==0,
+        "a state update with a read pending waits for the tick");
+  clock_us=10100300;
+  check(!queue(2,report_kind::transition,state_id) && submitted==0 && s.pump.ready(),
+        "a button or touch edge waits for the tick too");
+  evt_vhf_ready_for_next_report(&s);
+  check(submitted==0 && s.pump.ready(),"the readiness callback leaves a paced state report queued");
+  clock_us=10104000;sc26_keepalive_tick(&p);
+  check(submitted==1 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==2 && s.sc26.last_report_us==10104000,
+        "the tick sends the queued edge first");
+  s.pump.set_ready();clock_us=10104200;
+  check(!queue(3,report_kind::continuous,state_id) && submitted==1,"an update right after a report is not sent 0.2 ms behind it");
+  clock_us=10108000;sc26_keepalive_tick(&p);
+  check(submitted==2 && first_int(s.pump.in_flight_)==42 && s.sc26.last_report_us==10108000,
+        "the next tick sends the state as encoded at the tick, one tick after the edge");
+  // Asides are not paced, and do not jump a state report that is waiting.
+  s.pump.set_ready();clock_us=10109000;
+  check(queue(7,report_kind::aside,battery_id) && submitted==3 && last_submitted_id==battery_id && s.sc26.last_report_us==10108000,
+        "an aside with nothing ahead of it goes out at once and does not move the cadence clock");
+  s.pump.set_ready();
+  check(!queue(4,report_kind::transition,state_id) && !queue(8,report_kind::aside,battery_id) && submitted==3,
+        "an aside behind a waiting edge waits with it");
+  clock_us=10112000;sc26_keepalive_tick(&p);
+  check(submitted==4 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==4 && !s.sc26_report_owed,"the tick sends the edge");
+  evt_vhf_ready_for_next_report(&s);
+  check(submitted==5 && last_submitted_id==battery_id,"the aside follows on the readiness callback");
+  // A tick that finds an aside next in line still owes the state report.
+  s.pump.set_ready();
+  {int aside=9;check(s.pump.enqueue(&aside,sizeof(aside),battery_id,report_kind::aside),"an aside queued ahead of the tick");}
+  clock_us=10116000;sc26_keepalive_tick(&p);
+  check(submitted==6 && last_submitted_id==battery_id && s.sc26_report_owed && s.sc26.last_report_us==10112000,
+        "a due tick that takes an aside leaves the state report owed");
+  clock_us=10116050;evt_vhf_ready_for_next_report(&s);
+  check(submitted==7 && last_submitted_id==state_id && !s.sc26_report_owed && s.sc26.last_report_us==10116050,
+        "the owed state report follows on the readiness callback and settles the debt");
+  // A tick without a pending read owes a report only when one was due: 1 ms after the last
+  // report nothing is owed, or the next update would follow that report at once.
+  clock_us=10117000;sc26_keepalive_tick(&p);
+  check(submitted==7 && !s.sc26_report_owed,"a tick without a pending read right after a report owes nothing");
+  // A due tick without a pending read owes the report; the reader's return sends it at once.
+  clock_us=10120050;sc26_keepalive_tick(&p);
+  check(submitted==7 && s.sc26_report_owed && p.sc26_timer_parked,"a due tick without a pending read owes the state report");
+  p.sc26_timer_parked=false; // another controller would keep the worker running
+  check(!queue(5,report_kind::transition,state_id) && submitted==7,"nothing is taken while VHF has no read pending");
+  clock_us=10121000;evt_vhf_ready_for_next_report(&s);
+  check(submitted==8 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==5 && !s.sc26_report_owed && s.sc26.last_report_us==10121000,
+        "the owed edge goes out when the reader returns");
+  s.pump.set_ready();clock_us=10121100;
+  check(!queue(6,report_kind::continuous,state_id) && submitted==8,"and the cadence holds again afterwards");
+  // A battery-only tick (state sent less than the early-wake threshold ago) leaves queued state alone.
+  s.sc26.last_battery_us=0;clock_us=10122000;s.sc26.last_report_us=10121000;
+  {int edge=11;check(s.pump.enqueue(&edge,sizeof(edge),state_id,report_kind::transition),"an edge queued before a battery-only tick");}
+  sc26_keepalive_tick(&p);
+  check(submitted==8 && s.pump.ready() && !s.sc26_report_owed,"a battery-only tick does not pull a state report forward");
+  clock_us=10125000;sc26_keepalive_tick(&p);
+  check(submitted==9 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==11,"the edge leaves on its own tick");
+  evt_vhf_ready_for_next_report(&s);
+  check(submitted==10 && last_submitted_id==battery_id,"the battery report follows it");
+  // Without a worker to pace them, reports go out as they are queued.
+  s.pump.set_ready();p.sc26_timer_parked=true;arms=0;clock_us=10130000;
+  check(queue(12,report_kind::continuous,state_id) && submitted==11 && arms==1 && !p.sc26_timer_parked && s.sc26.last_report_us==10130000,
+        "a parked worker does not hold a report: it is sent and restarts the cadence");
+  s.pump.set_ready();p.sc26_timer_running=false;
+  check(queue(13,report_kind::continuous,state_id) && submitted==12,"no running worker: sent at once");
+  s.pump.set_ready();p.sc26_timer_running=true;p.sc26_keepalive_timer=nullptr;
+  check(queue(14,report_kind::continuous,state_id) && submitted==13,"no timer: sent at once");
+  p.sc26_keepalive_timer=(void*)1;s.pump.set_ready();s.selected_profile=(int)lvg::profile::dualsense;
+  check(queue(15,report_kind::continuous,state_id) && submitted==14,"other profiles are never held");
+  s.selected_profile=1;
+  // The report's own clock is the time it leaves, not the time it was encoded.
+  s.pump.set_ready();std::uint8_t wire[46]{};wire[0]=state_id;const std::uint32_t encoded_at=10140000;memcpy(wire+30,&encoded_at,4);
+  check(s.pump.enqueue(wire,sizeof(wire),state_id,report_kind::transition),"a full-size edge encoded at arrival");
+  clock_us=10143900;lock_context(&p);std::ignore=pump_report_locked(&p,s,nullptr,0,state_id,report_kind::continuous,&next,&have,&vhf,false,true);unlock_context(&p);
+  std::uint32_t stamped=0;memcpy(&stamped,s.pump.in_flight_.data+30,4);std::uint32_t copied=0;memcpy(&copied,next.data+30,4);
+  check(have && stamped==10143900 && copied==10143900,"a queued report is stamped with the time it leaves");
+  std::ignore=submit_taken(&p,s,next,vhf);
+  std::uint8_t aside_wire[46]{};aside_wire[0]=battery_id;s.pump.set_ready();
+  check(s.pump.enqueue(aside_wire,sizeof(aside_wire),battery_id,report_kind::aside),"a full-size aside");
+  lock_context(&p);std::ignore=pump_report_locked(&p,s,nullptr,0,battery_id,report_kind::aside,&next,&have,&vhf);unlock_context(&p);
+  memcpy(&stamped,s.pump.in_flight_.data+30,4);
+  check(have && stamped==0,"only the state report carries the clock");
+  std::ignore=submit_taken(&p,s,next,vhf);}
  c.sc26_keepalive_thread=(void*)1;joining=&c;start_sc26_keepalive(&c);
  check(c.sc26_timer_running,"exiting worker cannot clear replacement worker's running flag");
  {// D14-01: with a running worker a motion sample is folded and carried by the next tick;
@@ -247,19 +356,26 @@ int main(){int failures=0;
 '''
 signatures = [
  '[[nodiscard]] bool accepts_vhf_callbacks(const controller_slot &slot) noexcept',
+ '[[nodiscard]] bool sc26_holds_state(const device_context *const context, const controller_slot &slot) noexcept',
  'void stamp_sc26_sequence(controller_slot &slot, lvg::driver::report_buffer &report) noexcept',
  'void mark_sc26_report_taken(\n  device_context *const context,\n  controller_slot &slot,\n'
  '  lvg::driver::report_buffer &report,\n  const bool rearm_keepalive) noexcept',
  '[[nodiscard]] NTSTATUS pump_report_locked(\n  device_context *const context,\n  controller_slot &slot,\n'
  '  const void *const data,\n  const ULONG length,\n  const UCHAR report_id,\n  const lvg::driver::report_kind kind,\n'
  '  lvg::driver::report_buffer *const next,\n  bool *const have_next,\n  VHFHANDLE *const vhf,\n'
- '  const bool rearm_keepalive = true) noexcept',
+ '  const bool rearm_keepalive = true,\n  const bool sc26_state_due = false) noexcept',
  'NTSTATUS submit_taken(\n  device_context *const context,\n  controller_slot &slot,\n'
  '  const lvg::driver::report_buffer &next,\n  const VHFHANDLE vhf) noexcept',
  'bool sc26_keepalive_tick(device_context *const context) noexcept',
  'void evt_vhf_ready_for_next_report(PVOID vhf_client_context)',
  'void arm_sc26_keepalive(device_context *const context) noexcept',
  'void start_sc26_keepalive(device_context *const context) noexcept']
+# The input path is one branch of a long IOCTL handler and is not compiled here.
+# Its one pacing rule is checked on the text: the input state that starts the
+# worker takes its report unrestricted (sc26_state_due = start_keepalive), since
+# a worker that then fails to start would leave a held report with no sender.
+if '--baseline' not in sys.argv and '&next, &have_next, &vhf, true, start_keepalive);' not in source:
+    raise SystemExit('FAIL: the input state that starts the keep-alive worker must send its report at once')
 prefix = prefix.replace('// PRODUCTION_TIMING_CONSTANTS', '\n'.join(
     constant(name) for name in ('k_sc26_tick_ms', 'k_sc26_resend_after_us', 'k_sc26_battery_period_us')))
 with tempfile.TemporaryDirectory(prefix='sc26-keepalive-') as directory:

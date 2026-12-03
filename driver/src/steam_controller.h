@@ -26,6 +26,9 @@ inline constexpr std::uint16_t k_sc26_product_id = lvg::sc26_usb::product_id;
 inline constexpr std::uint16_t k_sc26_version = lvg::sc26_usb::version;
 
 using sc26_input_report = lvg::sc26_usb::input_report;
+// Where the state report's microsecond clock sits, for the driver to stamp a
+// queued report with the time it leaves rather than the time it was built.
+inline constexpr std::size_t k_sc26_timestamp_offset = offsetof(sc26_input_report, imu_timestamp);
 using sc26_battery_report = lvg::sc26_usb::battery_report;
 
 struct sc26_state {
