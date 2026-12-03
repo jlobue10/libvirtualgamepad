@@ -231,10 +231,12 @@ int monitor(int seconds) {
     std::printf("open failed: error %lu (another reader may hold it exclusively)\n", GetLastError());
     return 1;
   }
-  std::printf("Each second: reports/s, largest gap between reports, sequence-byte gaps (count, reports lost), largest\n"
-              "imu_timestamp step and backwards steps, reports whose stick value changed (the effective stick update\n"
-              "rate), buttons, grip and stick touch bits seen (L/R), then left/right stick statistics over that second.\n"
-              "A whole-run summary of the sticks follows at the end.\n"
+  std::printf("Each second: reports/s, largest gap between reports, sequence-byte gaps (count, reports lost), smallest and\n"
+              "largest imu_timestamp step and backwards steps, reports whose stick value changed (the effective stick\n"
+              "update rate), buttons, grip and stick touch bits seen (L/R), the right pad's speed while touched (mean\n"
+              "over the second and the fastest single report, in pad widths per second, each report's travel over its\n"
+              "imu_timestamp step), then left/right stick statistics over that second.\n"
+              "A whole-run summary of the sticks and of the right pad follows at the end.\n"
               "Do not select text in this console while it runs: that pauses the process and shows up as gaps.\n");
   // The gap column is measured on arrival in this process; keep scheduling jitter out of it.
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -253,7 +255,16 @@ int monitor(int seconds) {
   // The unit's sequence byte advances by exactly 1 per report and its imu_timestamp by ~4 ms;
   // a virtual device that drops or reorders reports shows here.
   int last_seq = -1; unsigned seq_gaps = 0, seq_lost = 0, seq_gaps_all = 0, seq_lost_all = 0;
-  bool have_ts = false; std::uint32_t last_ts = 0; double ts_max_ms = 0; unsigned ts_back = 0;
+  bool have_ts = false; std::uint32_t last_ts = 0; double ts_max_ms = 0, ts_min_ms = 1e9; unsigned ts_back = 0;
+  // The right pad's speed as a reader of the report sees it: travel between two touched reports over
+  // the step of imu_timestamp between them. The real unit moves a pad by one sample per ~4 ms report,
+  // so the fastest report of a swipe stays within a small multiple of the swipe's mean. A virtual
+  // device that puts a client's packet timing on the wire shows single reports far above the mean
+  // (a whole Bluetooth interval of travel a fraction of a millisecond after the previous report),
+  // and that is the speed a trackball keeps when the finger lifts.
+  bool pad_was_touched = false; short prev_px = 0, prev_py = 0;
+  double pad_path = 0, pad_time_s = 0, pad_peak = 0, pad_path_all = 0, pad_time_all = 0, pad_peak_all = 0;
+  unsigned pad_fast = 0, pad_fast_all = 0, pad_steps_all = 0;
   // Reports whose stick value differs from the previous report's: the effective stick update
   // rate, as opposed to the report rate padded by keep-alives and motion resends.
   bool have_sticks = false; short prev_lx = 0, prev_ly = 0, prev_rx = 0, prev_ry = 0; unsigned left_updates = 0, right_updates = 0;
@@ -280,7 +291,25 @@ int monitor(int seconds) {
         const std::uint32_t ts = ule32(report.data() + 30);
         if (have_ts) {
           const std::uint32_t d = ts - last_ts;  // wraps correctly for a 32-bit microsecond clock
-          if (d > 0x80000000u) ++ts_back; else ts_max_ms = std::max(ts_max_ms, d / 1000.0);
+          if (d > 0x80000000u) ++ts_back; else { ts_max_ms = std::max(ts_max_ms, d / 1000.0); ts_min_ms = std::min(ts_min_ms, d / 1000.0); }
+          const bool pad_touched = (ule32(report.data() + 2) & sc::btn_right_pad_touch) != 0;
+          const short px = static_cast<short>(report[24] | (report[25] << 8)), py = static_cast<short>(report[26] | (report[27] << 8));
+          if (pad_touched && pad_was_touched && d != 0 && d <= 0x80000000u) {
+            const double travel = std::hypot(static_cast<double>(px) - prev_px, static_cast<double>(py) - prev_py) / 65536.0;
+            const double step_s = d / 1e6;
+            pad_time_s += step_s; pad_time_all += step_s; pad_path += travel; pad_path_all += travel;
+            if (travel > 0) {
+              const double speed = travel / step_s;
+              pad_peak = std::max(pad_peak, speed); pad_peak_all = std::max(pad_peak_all, speed);
+              ++pad_steps_all;
+              // A report under 2 ms after the previous one that still moved the pad: no real unit sends one.
+              if (d < 2000) { ++pad_fast; ++pad_fast_all; }
+            }
+          }
+          pad_was_touched = pad_touched; prev_px = px; prev_py = py;
+        } else {
+          pad_was_touched = (ule32(report.data() + 2) & sc::btn_right_pad_touch) != 0;
+          prev_px = static_cast<short>(report[24] | (report[25] << 8)); prev_py = static_cast<short>(report[26] | (report[27] << 8));
         }
         last_ts = ts; have_ts = true;
       }
@@ -304,18 +333,27 @@ int monitor(int seconds) {
     }
     if (GetTickCount64() >= next_print) {
       next_print += 1000;
-      std::printf("[%3llus] %3u rep/s gap %5.1f ms seq gaps %u (%u lost) ts max %5.1f ms back %u stick upd L %u R %u buttons 0x%08x (%u changes) grips %s%s touch %s%s | ",
+      std::printf("[%3llus] %3u rep/s gap %5.1f ms seq gaps %u (%u lost) ts min %4.1f max %5.1f ms back %u stick upd L %u R %u buttons 0x%08x (%u changes) grips %s%s touch %s%s | ",
                   (GetTickCount64() - (end - static_cast<ULONGLONG>(seconds) * 1000)) / 1000, count, max_gap_ms, seq_gaps, seq_lost,
-                  ts_max_ms, ts_back, left_updates, right_updates, last_buttons, button_changes,
+                  ts_min_ms > 1e8 ? 0.0 : ts_min_ms, ts_max_ms, ts_back, left_updates, right_updates, last_buttons, button_changes,
                   (grips & 1) ? "L" : "-", (grips & 2) ? "R" : "-", (stick_touch & 1) ? "L" : "-", (stick_touch & 2) ? "R" : "-");
+      if (pad_time_s > 0) {
+        std::printf("right pad mean %.2f peak %.2f widths/s, %u moves under 2 ms | ", pad_path / pad_time_s, pad_peak, pad_fast);
+      }
       left.print("left"); std::printf(" | "); right.print("right"); std::printf("\n");
-      count = other = 0; max_gap_ms = 0; seq_gaps = seq_lost = 0; ts_max_ms = 0; ts_back = 0; left_updates = right_updates = 0;
+      count = other = 0; max_gap_ms = 0; seq_gaps = seq_lost = 0; ts_max_ms = 0; ts_min_ms = 1e9; ts_back = 0; left_updates = right_updates = 0;
+      pad_path = pad_time_s = pad_peak = 0; pad_fast = 0;
       grips = stick_touch = 0; button_changes = 0; left = stick_stats {}; right = stick_stats {};
     }
   }
   CloseHandle(handle);
   std::printf("whole run: sequence gaps %u (%u reports lost)\n           ", seq_gaps_all, seq_lost_all);
   left_all.print("left"); std::printf("\n           "); right_all.print("right"); std::printf("\n");
+  if (pad_time_all > 0) {
+    std::printf("           right pad: touched %.1f s, mean %.2f widths/s, fastest single report %.2f widths/s, "
+                "%u of %u moving reports came under 2 ms after the previous report\n",
+                pad_time_all, pad_path_all / pad_time_all, pad_peak_all, pad_fast_all, pad_steps_all);
+  }
   return 0;
 }
 
