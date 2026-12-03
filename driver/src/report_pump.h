@@ -68,6 +68,13 @@ class report_pump {
   // Returns nullptr until VHF grants readiness or when nothing is waiting.
   [[nodiscard]] report_buffer *take() noexcept;
 
+  // take(), unless the report that would go next carries `held_report_id`:
+  // then nothing is taken and readiness is kept. For a report that leaves on a
+  // schedule of its own (the Steam Controller's state report, paced by the
+  // keep-alive worker) while replies and asides are still served as VHF asks.
+  // Whatever is queued behind a held report waits with it, so order is kept.
+  [[nodiscard]] report_buffer *take_unless(std::uint8_t held_report_id) noexcept;
+
   [[nodiscard]] bool ready() const noexcept {
     return ready_;
   }

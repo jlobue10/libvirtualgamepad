@@ -1877,6 +1877,46 @@ int main() {
   }
 
   {
+    // A report that leaves on a schedule of its own (the Steam Controller's
+    // state report, paced by the keep-alive tick) is not taken by take_unless,
+    // and neither is anything queued behind it; replies and asides ahead of it
+    // still are.
+    report_pump pump;
+    pump.reset();
+    report_buffer out {};
+    const std::uint8_t state[2] = {0x42, 1};
+    const std::uint8_t edge[2] = {0x42, 2};
+    const std::uint8_t aside[2] = {0x44, 3};
+    const std::uint8_t reply[2] = {0x21, 4};
+    const auto take_unless_state = [&pump, &out]() {
+      const report_buffer *const taken = pump.take_unless(0x42);
+      if (taken != nullptr) {
+        out = *taken;
+      }
+      return taken != nullptr;
+    };
+
+    check(pump.enqueue(state, sizeof(state), 0x42, report_kind::continuous), "paced snapshot queued");
+    check(!take_unless_state(), "nothing is taken without readiness");
+    pump.set_ready();
+    check(!take_unless_state() && pump.ready() && !pump.empty(), "a held snapshot stays queued and readiness is kept");
+    check(pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside), "aside queued behind the snapshot");
+    check(take_unless_state() && out.report_id == 0x44 && !pump.ready(), "an aside ahead of the snapshot is taken");
+    pump.set_ready();
+    check(pump.enqueue(edge, sizeof(edge), 0x42, report_kind::transition), "paced edge queued");
+    check(pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside), "aside queued behind the edge");
+    check(!take_unless_state() && pump.transitions_waiting() == 2, "an aside behind a held edge waits with it");
+    check(pump.enqueue(reply, sizeof(reply), 0x21, report_kind::priority), "reply queued");
+    check(take_unless_state() && out.report_id == 0x21, "a reply still goes ahead");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x42 && out.data[1] == 2, "take() sends the held edge");
+    pump.set_ready();
+    check(take_unless_state() && out.report_id == 0x44, "then the aside follows");
+    pump.set_ready();
+    check(!take_unless_state() && pump.empty(), "nothing left");
+  }
+
+  {
     // A stalled consumer must not be able to strand a button down. When the
     // queue fills, the oldest transition is dropped, so a lost press whose
     // release is still queued reads as released rather than held.

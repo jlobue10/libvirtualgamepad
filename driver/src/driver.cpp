@@ -83,8 +83,11 @@ constexpr LONG k_pid_tick_ms = 10;
 
 // The Steam Controller (2026) streams its state report at ~250 Hz whether or
 // not anything changed, and Steam paces its gyro integration and smoothing on
-// that cadence. The pump sends only on changes, so this timer resends the last
-// state once nothing has gone out for a tick. It runs only while a Steam
+// that cadence. While this timer's worker runs, it is the only sender of a
+// slot's state reports: a client's input, touch and motion updates change the
+// state (and queue their button and touch edges in order), and each tick sends
+// the oldest queued edge or else the newest state, so two state reports are
+// never closer than a tick (see sc26_holds_state). It runs only while a Steam
 // Controller slot is active and stops itself when none is left.
 constexpr LONG k_sc26_tick_ms = 4;
 // The keep-alive is armed for k_sc26_tick_ms after every state report that
@@ -211,6 +214,11 @@ struct controller_slot {
   // analog-only report when VHF is busy, so numbering at submission is what keeps
   // the stream Steam reads consecutive, like the unit's.
   std::uint8_t sc26_wire_sequence;
+  // The keep-alive tick had a state report due and could not send it: VHF had
+  // no read pending, a battery or haptic-ack aside was next in line, or an
+  // earlier submit was still inside VHF. The next take outside the tick may
+  // then send a state report at once. Cleared when a state report is taken.
+  bool sc26_report_owed;
   // Paces input reports so reads do not always complete instantly, which would
   // leave a polling application spinning.
   lvg::driver::report_pump pump;
@@ -612,6 +620,7 @@ void destroy_owned_controller(
   slot.switch_pro.reset();
   slot.sc26.reset();
   slot.sc26_wire_sequence = 0;
+  slot.sc26_report_owed = false;
   // Per-slot serial so two virtual Steam Controllers never collide in Steam.
   slot.sc26.features.unit_serial[9] = static_cast<char>('0' + (request.controller_id / 10) % 10);
   slot.sc26.features.unit_serial[10] = static_cast<char>('0' + request.controller_id % 10);
@@ -766,11 +775,32 @@ void stamp_sc26_sequence(controller_slot &slot, lvg::driver::report_buffer &repo
   }
 }
 
+// True while a Steam Controller slot's state reports wait for the keep-alive
+// tick. A streaming client delivers its packets in bursts and gaps (a Bluetooth
+// controller's 15 ms interval, the network's jitter). A state report per packet
+// put those arrival times on the wire: a report half a millisecond after the
+// previous one carrying a whole interval of trackpad travel, which Steam reads
+// as a speed many times the finger's and keeps as the trackball's momentum when
+// the finger lifts. The real unit never does that: one report per ~4 ms, each
+// with the position of that moment. So outside the tick only replies and asides
+// are taken (report_pump::take_unless) unless the tick left a state report owed.
+// Without a worker (no timer, the cadence not started, or parked because nobody
+// reads) reports go out as they are queued, and the first one restarts the
+// cadence; the input state that starts a worker passes sc26_state_due for the
+// same reason. Call under state_lock.
+[[nodiscard]] bool sc26_holds_state(const device_context *const context, const controller_slot &slot) noexcept {
+  return is_steam_controller(slot.selected_profile) && context->sc26_keepalive_timer != nullptr &&
+         context->sc26_timer_running && !context->sc26_timer_parked && !slot.sc26_report_owed;
+}
+
 // A report just taken from the pump for VHF: number it, and when it is a Steam
 // Controller state report, mark the clock the keep-alive goes by and (unless the
 // caller arms once for every slot afterwards) re-arm the timer. Stamping at take
 // time rather than at enqueue keeps the cadence measured from the report that
-// went on the wire, also when a snapshot waited for the readiness callback.
+// went on the wire, also when a snapshot waited for the readiness callback. The
+// report's own microsecond clock gets the same time: a button or touch edge is
+// encoded when the client's packet arrives and may wait for the tick, and Steam
+// measures gyro and trackpad travel against the differences of that field.
 // Call under state_lock.
 void mark_sc26_report_taken(
   device_context *const context,
@@ -780,7 +810,13 @@ void mark_sc26_report_taken(
   stamp_sc26_sequence(slot, report);
   if (report.report_id == lvg::driver::k_sc26_input_report_id &&
       is_steam_controller(slot.selected_profile)) {
-    slot.sc26.last_report_us = now_us();
+    const std::uint64_t now = now_us();
+    slot.sc26.last_report_us = now;
+    slot.sc26_report_owed = false;
+    if (report.length >= lvg::driver::k_sc26_timestamp_offset + sizeof(std::uint32_t)) {
+      const auto stamp = static_cast<std::uint32_t>(now);
+      std::memcpy(report.data + lvg::driver::k_sc26_timestamp_offset, &stamp, sizeof(stamp));
+    }
     if (rearm_keepalive) {
       arm_sc26_keepalive(context);
     }
@@ -804,15 +840,22 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
 
 // Caller holds state_lock and has checked accepts_vhf_callbacks. A readiness
 // callback during a submit grants credit but leaves the packet untouched.
+// While the keep-alive tick paces a Steam Controller slot (sc26_holds_state) a
+// queued state report, and whatever is queued behind it, stays queued for the
+// tick; replies and asides are still taken. The tick, and the input state that
+// starts the worker, pass sc26_state_due to take whatever is next.
 [[nodiscard]] VHFHANDLE take_report_locked(
   device_context *const context,
   controller_slot &slot,
-  const bool rearm_keepalive) noexcept {
+  const bool rearm_keepalive,
+  const bool sc26_state_due) noexcept {
   if (slot.submits_in_flight != 0) {
     return nullptr;
   }
 
-  auto *const taken = slot.pump.take();
+  auto *const taken = !sc26_state_due && sc26_holds_state(context, slot)
+                        ? slot.pump.take_unless(lvg::driver::k_sc26_input_report_id)
+                        : slot.pump.take();
   if (taken == nullptr) {
     return nullptr;
   }
@@ -831,6 +874,8 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
 // behind a newer input that was encoded in between. A Steam Controller state
 // report that leaves also marks the clock the keep-alive goes by and re-arms
 // it, unless the caller is the keep-alive tick, which arms once at its end.
+// While the tick paces a Steam Controller slot (sc26_holds_state) a queued state
+// report stays queued here; the tick passes sc26_state_due to take it.
 // Admission is accepts_vhf_callbacks: VHF may ask for reports from inside
 // VhfStart, so a Starting slot with a published handle is served like an
 // Active one; the IOCTL and keep-alive callers gate on Active themselves.
@@ -842,7 +887,8 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
   const UCHAR report_id,
   const lvg::driver::report_kind kind,
   VHFHANDLE *const out_vhf,
-  const bool rearm_keepalive = true) noexcept {
+  const bool rearm_keepalive = true,
+  const bool sc26_state_due = false) noexcept {
   *out_vhf = nullptr;
   if (!accepts_vhf_callbacks(slot)) {
     return STATUS_DEVICE_NOT_READY;
@@ -850,7 +896,7 @@ void wait_for_submits(device_context *const context, controller_slot &slot) noex
   if (data != nullptr) {
     std::ignore = slot.pump.enqueue(data, length, report_id, kind);
   }
-  *out_vhf = take_report_locked(context, slot, rearm_keepalive);
+  *out_vhf = take_report_locked(context, slot, rearm_keepalive, sc26_state_due);
   return STATUS_SUCCESS;
 }
 
@@ -865,7 +911,9 @@ NTSTATUS submit_taken(
     --slot.submits_in_flight;
     // Consume any credit granted during the call before dropping the lock.
     // With no credit, the pump retains the packet payload for deferred reads.
-    vhf = accepts_vhf_callbacks(slot) ? take_report_locked(context, slot, true) : nullptr;
+    // A Steam Controller state report the tick paces is not taken here; one the
+    // tick left owed (it found this submit in flight) is.
+    vhf = accepts_vhf_callbacks(slot) ? take_report_locked(context, slot, true, false) : nullptr;
     unlock_context(context);
 
     if (vhf == nullptr) {
@@ -904,7 +952,8 @@ NTSTATUS pump_report(
 }
 
 // VHF can accept another report. Drain one, preferring initialization replies,
-// then ordered transitions, then the newest continuous state.
+// then ordered transitions, then the newest continuous state. A Steam
+// Controller state report the keep-alive tick paces stays queued for the tick.
 void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
   auto *const slot = static_cast<controller_slot *>(vhf_client_context);
   if (slot == nullptr || slot->parent == nullptr) {
@@ -916,7 +965,7 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
   lock_context(context);
   if (accepts_vhf_callbacks(*slot)) {
     slot->pump.set_ready();
-    vhf = take_report_locked(context, *slot, true);
+    vhf = take_report_locked(context, *slot, true, false);
     if (context->sc26_timer_parked && slot->have_last_input &&
         is_steam_controller(slot->selected_profile)) {
       // The reader is back (Steam reopened the device, or the HID child
@@ -1328,9 +1377,12 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
       context->sc26_timer_running = true;
     }
     VHFHANDLE vhf = nullptr;
+    // The report that starts the cadence is its first one and goes out now: the
+    // worker is claimed above but not started yet, and if it cannot be started
+    // nothing else would send a report held for its tick.
     const NTSTATUS queued = pump_report_locked(context, slot, &sc26_report, sizeof(sc26_report),
                                                lvg::driver::k_sc26_input_report_id, sc26_kind,
-                                               &vhf);
+                                               &vhf, true, start_keepalive);
     unlock_context(context);
     if (start_keepalive) {
       // Started outside the lock: the worker takes state_lock on every tick.
@@ -2061,7 +2113,12 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
         // VHF has no read pending (Steam closed the handle, or the HID child is
         // still starting): an encode would only overwrite the latest snapshot the
         // readiness callback drains later. Move the cadence clock so the first
-        // resend after the reader returns is due a tick later, not at once.
+        // resend after the reader returns is due a tick later, not at once. A
+        // state report that was due is owed: the readiness callback or the next
+        // update may send what is queued without waiting for another tick.
+        if (now >= slot.sc26.last_report_us && now - slot.sc26.last_report_us >= k_sc26_resend_after_us) {
+          slot.sc26_report_owed = true;
+        }
         slot.sc26.last_report_us = now;
         continue;
       }
@@ -2090,10 +2147,21 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
       }
       auto &item = pending[count];
       // The tick arms the timer once below for every slot; no per-slot re-arm.
+      // With a state report due the take is unrestricted: a button or touch
+      // edge that waited for this tick goes first, the snapshot just encoded
+      // otherwise. A battery-only tick leaves queued state reports alone.
       const auto status = pump_report_locked(context, slot,
         resend_due ? &report : nullptr, resend_due ? static_cast<ULONG>(sizeof(report)) : 0,
         lvg::driver::k_sc26_input_report_id, lvg::driver::report_kind::continuous,
-        &item.vhf, false);
+        &item.vhf, false, resend_due);
+      if (NT_SUCCESS(status) && resend_due &&
+          (item.vhf == nullptr || slot.read_transfer.reportId != lvg::driver::k_sc26_input_report_id)) {
+        // An aside was next in line, or an earlier submit is still inside VHF
+        // and nothing could be taken. The state report follows on VHF's
+        // readiness callback, or when that submit returns, instead of losing
+        // this tick.
+        slot.sc26_report_owed = true;
+      }
       if (NT_SUCCESS(status) && item.vhf != nullptr) {
         item.slot = &slot;
         ++count;
