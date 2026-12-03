@@ -37,7 +37,8 @@ lifetime lock in callbacks. Unused WDF setup/request routines fail closed.
 The Steam Controller keep-alive worker's user-mode primitives (waitable timer,
 stop event, worker thread) also fail closed in `support/vhf/windows.h`: the
 fixture never creates those handles, so no worker runs here and the keep-alive
-scheduling is covered by `test_sc26_keepalive.py` instead; only the performance
+scheduling, including the pacing of Steam Controller state reports onto the
+tick, is covered by `test_sc26_keepalive.py` instead; only the performance
 counter (the report clock) and `SwitchToThread` (the submit drain) are live. VHF
 callbacks are deliberately injected during deletion to verify rejection while
 storage is retained. Cancellation-state injection tests a defensive branch;

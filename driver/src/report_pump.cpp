@@ -162,4 +162,20 @@ report_buffer *report_pump::take() noexcept {
   return nullptr;
 }
 
+report_buffer *report_pump::take_unless(const std::uint8_t held_report_id) noexcept {
+  if (!ready_) {
+    return nullptr;
+  }
+
+  // The same order take() serves.
+  const report_buffer *const next = priority_count_ > 0     ? &priority_[0]
+                                    : transition_count_ > 0 ? &transitions_[transition_head_]
+                                    : have_latest_          ? &latest_
+                                                            : nullptr;
+  if (next == nullptr || next->report_id == held_report_id) {
+    return nullptr;
+  }
+  return take();
+}
+
 }  // namespace lvg::driver
