@@ -2017,6 +2017,34 @@ int main() {
   }
 
   {
+    // The button word of a report queued without classify(): a Steam
+    // Controller touch edge shows in the word the input states are compared
+    // by, and the input state that follows it is not a second edge.
+    report_pump pump;
+    pump.reset();
+    constexpr std::uint32_t a_button = 0x1;
+    constexpr std::uint32_t pad_touch = 0x100000;
+
+    pump.record_buttons(pad_touch);
+    check(pump.classify(pad_touch, 0, 0) == report_kind::transition,
+          "a recorded word does not stand in for the first input state");
+    check(pump.classify(pad_touch, 0, 0) == report_kind::continuous, "the same word again is continuous");
+    check(pump.classify(0, 0, 0) == report_kind::transition, "without a record the touch bit clearing reads as an edge");
+    pump.record_buttons(pad_touch);
+    check(pump.classify(pad_touch, 0, 0) == report_kind::continuous, "the input state after a recorded touch edge is continuous");
+    pump.record_buttons(0);
+    check(pump.classify(0, 0, 0) == report_kind::continuous, "and so is the one after the recorded lift");
+    pump.record_buttons(pad_touch);
+    check(pump.classify(pad_touch | a_button, 0, 0) == report_kind::transition, "a button pressed since the record is an edge");
+    pump.record_buttons(pad_touch | a_button);
+    check(pump.classify(pad_touch, 0, 0) == report_kind::transition, "and so is its release");
+    check(pump.classify(pad_touch, 200, 0) == report_kind::transition, "a trigger crossing its threshold still is");
+    pump.record_buttons(pad_touch);
+    check(pump.classify(pad_touch, 100, 0) == report_kind::continuous, "a record leaves the trigger thresholds alone");
+    check(pump.classify(pad_touch, 0, 0) == report_kind::transition, "so the trigger's release is an edge");
+  }
+
+  {
     // A stalled consumer must not be able to strand a button down. When the
     // queue fills, the oldest transition is dropped, so a lost press whose
     // release is still queued reads as released rather than held.

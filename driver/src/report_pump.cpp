@@ -57,6 +57,12 @@ report_kind report_pump::classify(
   return discrete_change ? report_kind::transition : report_kind::continuous;
 }
 
+void report_pump::record_buttons(const std::uint32_t buttons) noexcept {
+  // have_signature_ is left alone: before the first classify() there is
+  // nothing to compare against, and that input state is a transition anyway.
+  last_buttons_ = buttons;
+}
+
 bool report_pump::transition_queued() const noexcept {
   for (std::uint8_t i = 0; i < transition_count_; ++i) {
     if (!transition_aside_[(transition_head_ + i) % k_transition_capacity]) {

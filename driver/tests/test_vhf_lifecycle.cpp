@@ -639,6 +639,66 @@ void test_power_down_waits_for_in_flight_submit() {
   unlock_context(&f.context);
   on_submit = {};
 }
+
+// A Steam Controller's touch and input states arrive as separate requests and
+// share one report pump. No keep-alive worker runs under this fixture and VHF
+// asks for nothing until the end, so every report queues and the ordered queue
+// counts the edges: one per button or touch change, none for the input state
+// that merely follows a touch change, and a lift keeps the pad's last MOVE
+// ahead of itself.
+void test_steam_controller_touch_edges() {
+  fixture f;
+  CHECK(f.create(lvg::profile::steam_controller) == STATUS_SUCCESS);
+  auto &slot = f.context.controllers[0];
+  const auto h = handles.back().get();
+  lvg::input_state_request state {};
+  const auto input_state = [&] { return submit_input_state(&f.context, &f.owner, state); };
+  const auto touch = [&](const lvg::touch_event event, const std::uint16_t x) {
+    lvg::touch_state_request request {};
+    request.contact_index = 1;  // the right pad
+    request.event_type = static_cast<std::uint8_t>(event);
+    request.x = x; request.y = 0x8000; request.pressure = 0x4000;
+    return submit_touch_state(&f.context, &f.owner, request);
+  };
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 1);
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 1);
+  CHECK(touch(lvg::touch_event::down, 0x2000) == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 2);
+  // The pad's touch bit is in the button word the input states are compared
+  // by, and the touch report recorded it: this state is no second edge.
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 2);
+  CHECK(touch(lvg::touch_event::move, 0x6000) == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 2);
+  // The lift: the waiting MOVE is queued ahead of it.
+  CHECK(touch(lvg::touch_event::up, 0) == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 4);
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 4);
+  // A button of the input state's own is an edge, pressed and released.
+  state.buttons = lvg::button_mask::start;
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 5);
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 5);
+  // So is one that changes together with a touch.
+  CHECK(touch(lvg::touch_event::down, 0x2000) == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 6);
+  state.buttons = 0;
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 7);
+  CHECK(touch(lvg::touch_event::cancel_all, 0) == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 8);
+  CHECK(input_state() == STATUS_SUCCESS); CHECK(slot.pump.transitions_waiting() == 8);
+
+  // On the wire, in order: first state, DOWN, the MOVE, the lift.
+  const auto next = [&] {
+    lvg::sc26_usb::input_report report {};
+    const int before = submits;
+    ready(h);
+    CHECK(submits == before + 1); CHECK(h->bytes.size() == sizeof(report));
+    if (h->bytes.size() == sizeof(report)) std::memcpy(&report, h->bytes.data(), sizeof(report));
+    return report;
+  };
+  const auto touched = [](const lvg::sc26_usb::input_report &report) {
+    return (report.buttons & lvg::sc26_usb::btn_right_pad_touch) != 0;
+  };
+  CHECK(!touched(next()));
+  const auto down = next(); CHECK(touched(down));
+  const auto move = next(); CHECK(touched(move)); CHECK(move.right_pad_x > down.right_pad_x);
+  const auto lift = next(); CHECK(!touched(lift));
+  CHECK(slot.pump.transitions_waiting() == 4);
+}
 } // namespace
 
 NTSTATUS VhfCreate(VHF_CONFIG *config, VHFHANDLE *out) {
@@ -770,6 +830,7 @@ int main(int argc, char **argv) {
     test_power_lifecycle(); test_profiles(); test_start_rollback(); test_prestart_failures();
     test_reentrant_reads(); test_callback_admission(); test_release_restart(); test_concurrent_teardown();
     test_power_down_waits_for_in_flight_submit();
+    test_steam_controller_touch_edges();
     std::printf("VHF production lifecycle: %d checks, %d failures\n", checks.load(), failures.load());
   } else {
     std::fprintf(stderr, "usage: %s [--initialization-only]\n", argv[0]);

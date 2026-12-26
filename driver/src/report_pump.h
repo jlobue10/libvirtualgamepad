@@ -98,6 +98,13 @@ class report_pump {
     std::uint8_t left_trigger,
     std::uint8_t right_trigger) noexcept;
 
+  // Records the button word of a report that was queued without classify():
+  // one built from an event that arrives apart from the input state and still
+  // shows in that word (a Steam Controller pad's touch bit). The edge is in
+  // the queue already, so the next input state compares against this word and
+  // is a transition only when a button of its own changed.
+  void record_buttons(std::uint32_t buttons) noexcept;
+
   [[nodiscard]] std::uint8_t transitions_waiting() const noexcept {
     return transition_count_;
   }

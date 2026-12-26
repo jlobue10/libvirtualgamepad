@@ -1080,6 +1080,13 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     lvg::driver::sc26_tick(&slot.sc26, now_us());
     const lvg::driver::sc26_input_report report =
       lvg::driver::encode_sc26_input(slot.last_input, &slot.sc26);
+    // This report is queued without the input path's classify(): a touch, or
+    // a motion sample when no worker carries it. Its button word holds the pad
+    // touch bits, so it becomes the word the next input state is compared
+    // against. Otherwise the input state after every touch DOWN or UP differs
+    // by that bit alone and travels as an edge of its own, a tick to itself
+    // under the paced cadence, for a change this report already carries.
+    slot.pump.record_buttons(lvg::sc26_usb::classify_buttons(slot.sc26.device, report.buttons));
     VHFHANDLE vhf = nullptr;
     const NTSTATUS queued = pump_report_locked(context, slot, &report, sizeof(report),
                                                lvg::driver::k_sc26_input_report_id, kind,
