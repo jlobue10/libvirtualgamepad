@@ -229,7 +229,8 @@ int main(){int failures=0;
   // submits the slot-owned packet and resumes a parked keep-alive timer.
   auto& s=c.controllers[0];s.parent=&c;s.pump.ready_=false;s.submits_in_flight=0;s.sc26_wire_sequence=20;int report=43;
   check(s.pump.enqueue(&report,sizeof(report),lvg::driver::k_sc26_input_report_id,lvg::driver::report_kind::continuous),"a state queued while VHF holds no read");
-  c.sc26_timer_parked=true;arms=0;submitted=0;clock_us=70000;last_packet=nullptr;last_buffer=nullptr;
+  // Parked as a due tick without a reader parks it: with the state report owed.
+  c.sc26_timer_parked=true;s.sc26_report_owed=true;arms=0;submitted=0;clock_us=70000;last_packet=nullptr;last_buffer=nullptr;
   evt_vhf_ready_for_next_report(&s);
   check(submitted==1 && last_packet==&s.read_transfer && last_buffer==s.pump.in_flight_.data && last_packet->reportId==lvg::driver::k_sc26_input_report_id,
         "the readiness callback submits the slot-owned packet over the pump-owned buffer");
@@ -369,7 +370,38 @@ int main(){int failures=0;
          "a due tick that finds a submit in flight takes nothing and owes the state report");};
   check(queue(34,report_kind::aside,battery_id) && submitted==6 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==42
         && !s.sc26_report_owed && s.submits_in_flight==0 && s.sc26.last_report_us==10158000,
-        "the owed state report follows when that submit returns");}
+        "the owed state report follows when that submit returns");
+  // A tick can wake while a state report is still inside VHF: its timer was signalled before
+  // another thread sent a report the tick had left owed. It finds no read pending and parks,
+  // though the reader is there. An update queued then must not leave on that report's readiness
+  // callback, a fraction of a millisecond behind it: the callback resumes the worker and the
+  // update waits for its tick.
+  clock_us=10158100;arms=0;sc26_keepalive_tick(&p);
+  check(p.sc26_timer_parked && !s.sc26_report_owed && submitted==6 && arms==0,"an early tick behind a state report in flight parks the worker and owes nothing");
+  clock_us=10158300;
+  check(!queue(41,report_kind::transition,state_id) && submitted==6,"an update queued meanwhile waits for VHF's read");
+  clock_us=10158500;timer_due=0;evt_vhf_ready_for_next_report(&s);
+  check(submitted==6 && s.pump.ready() && !p.sc26_timer_parked && arms==1 && timer_due==-36000,
+        "the readiness callback resumes the parked worker and leaves the update for its tick");
+  clock_us=10162100;sc26_keepalive_tick(&p);
+  check(submitted==7 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==41 && s.sc26.last_report_us==10162100
+        && !s.sc26_report_owed && !p.sc26_timer_parked,
+        "which sends it a tick after the state report, not right behind it");
+  // A worker parked by a tick that was due (the reader really was away) left the report owed,
+  // and the reader's return still sends it at once.
+  clock_us=10166200;sc26_keepalive_tick(&p);
+  check(p.sc26_timer_parked && s.sc26_report_owed && !queue(43,report_kind::transition,state_id) && submitted==7,
+        "a due tick without a reader parks the worker with the state report owed");
+  clock_us=10170000;arms=0;timer_due=0;evt_vhf_ready_for_next_report(&s);
+  check(submitted==8 && first_int(s.pump.in_flight_)==43 && !s.sc26_report_owed && s.sc26.last_report_us==10170000,
+        "the reader's return sends the owed report at once");
+  check(!p.sc26_timer_parked && arms==1 && timer_due==-40000,"and arms the worker once, a full tick after it");
+  // A slot the callback does not resume the worker for (no input state yet) is not held by it.
+  s.have_last_input=false;p.sc26_timer_parked=true;
+  {int early=44;check(s.pump.enqueue(&early,sizeof(early),state_id,report_kind::continuous),"a report queued on a slot without an input state");}
+  clock_us=10171000;evt_vhf_ready_for_next_report(&s);
+  check(submitted==9 && first_int(s.pump.in_flight_)==44,"is sent at once: nothing would resume the worker for it");
+  s.have_last_input=true;p.sc26_timer_parked=false;}
  {// The last MOVE before a lift. A pad MOVE waits for the tick as the continuous snapshot, and
   // the lift, a transition, would supersede it when it arrives before that tick: the end of a
   // swipe never reached Steam. The touch path as written queues the MOVE ahead of the lift.
@@ -411,16 +443,16 @@ int main(){int failures=0;
   clock_us=b+53000;std::ignore=profile_report(s,report_kind::continuous);
   check(s.pump.have_latest && touch(b+53500,touch_event::down,86) && s.pump.ordered_count==1 && !s.pump.have_latest,"a touch DOWN still supersedes a waiting snapshot");
   tick(b+56000);check(sent(14,86,b+56000),"and is the next report");
-  // A MOVE that waits for VHF's read instead of the tick (nobody reads, the worker parked) is kept the same way.
-  t.sc26_timer_parked=true;s.pump.ready_=false;
-  check(touch(b+57000,touch_event::move,87) && touch(b+58000,touch_event::up,0) && submitted==14 && s.pump.ordered_count==2,
+  // A MOVE that waits for VHF's read instead of the tick (nobody reads, a due tick parked the worker) is kept the same way.
+  s.pump.ready_=false;clock_us=b+60000;sc26_keepalive_tick(&t);
+  check(t.sc26_timer_parked && s.sc26_report_owed && touch(b+61000,touch_event::move,87) && touch(b+62000,touch_event::up,0) && submitted==14 && s.pump.ordered_count==2,
         "without a reader the waiting MOVE is queued ahead of the UP too");
-  clock_us=b+60000;evt_vhf_ready_for_next_report(&s);check(sent(15,87,b+60000) && !t.sc26_timer_parked,"the reader's return sends the MOVE");
-  evt_vhf_ready_for_next_report(&s);tick(b+64000);check(sent(16,42,b+64000) && s.pump.ordered_count==0,"and the UP follows a tick later");
+  clock_us=b+64000;evt_vhf_ready_for_next_report(&s);check(sent(15,87,b+64000) && !t.sc26_timer_parked,"the reader's return sends the MOVE");
+  evt_vhf_ready_for_next_report(&s);tick(b+68000);check(sent(16,42,b+68000) && s.pump.ordered_count==0,"and the UP follows a tick later");
   // Other profiles carry touch inside every report and are left as they were.
-  s.selected_profile=(int)lvg::profile::dualsense;s.pump.ready_=false;
+  s.selected_profile=(int)lvg::profile::dualsense;s.pump.ready_=false;s.pump.have_latest=false;
   std::ignore=profile_report(s,report_kind::continuous);
-  check(s.pump.have_latest && touch(b+65000,touch_event::up,0) && s.pump.ordered_count==1 && !s.pump.have_latest,"another profile's lift supersedes the snapshot as before");
+  check(s.pump.have_latest && touch(b+93000,touch_event::up,0) && s.pump.ordered_count==1 && !s.pump.have_latest,"another profile's lift supersedes the snapshot as before");
   profile_report=nullptr;}
  c.sc26_keepalive_thread=(void*)1;joining=&c;start_sc26_keepalive(&c);
  check(c.sc26_timer_running,"exiting worker cannot clear replacement worker's running flag");

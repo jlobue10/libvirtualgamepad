@@ -787,7 +787,9 @@ void stamp_sc26_sequence(controller_slot &slot, lvg::driver::report_buffer &repo
 // Without a worker (no timer, the cadence not started, or parked because nobody
 // reads) reports go out as they are queued, and the first one restarts the
 // cadence; the input state that starts a worker passes sc26_state_due for the
-// same reason. Call under state_lock.
+// same reason. The readiness callback un-parks the worker before it takes
+// (evt_vhf_ready_for_next_report), so a parked worker releases a state report
+// there only when a due tick left it owed. Call under state_lock.
 [[nodiscard]] bool sc26_holds_state(const device_context *const context, const controller_slot &slot) noexcept {
   return is_steam_controller(slot.selected_profile) && context->sc26_keepalive_timer != nullptr &&
          context->sc26_timer_running && !context->sc26_timer_parked && !slot.sc26_report_owed;
@@ -965,11 +967,28 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
   lock_context(context);
   if (accepts_vhf_callbacks(*slot)) {
     slot->pump.set_ready();
-    vhf = take_report_locked(context, *slot, true, false);
-    if (context->sc26_timer_parked && slot->have_last_input &&
-        is_steam_controller(slot->selected_profile)) {
-      // The reader is back (Steam reopened the device, or the HID child
-      // finished starting): resume the cadence the worker parked.
+    // The reader is back (Steam reopened the device, or the HID child finished
+    // starting): resume the cadence the worker parked. The worker counts as
+    // running again before the take, so the take holds a paced state report
+    // like any other. A worker is not only parked by a reader that went away:
+    // a tick that wakes while this slot's state report is still inside VHF
+    // finds no read pending and parks too, a fraction of a millisecond after
+    // that report, and taking as "parked" would send a state report queued
+    // since then right behind it. Holding it here cannot strand it: the arm
+    // below schedules the tick that sends it, no later than one tick after
+    // the tick that parked. A worker parked by a tick that was due left the
+    // report owed, and that one still leaves now. A slot this callback does
+    // not resume for (no input state yet) is not held: the worker stays
+    // parked and sc26_holds_state says so.
+    const bool resume = context->sc26_timer_parked && slot->have_last_input &&
+                        is_steam_controller(slot->selected_profile);
+    if (resume) {
+      context->sc26_timer_parked = false;
+    }
+    vhf = take_report_locked(context, *slot, !resume, false);
+    if (resume) {
+      // Armed once, after the take: a tick after the state report that just
+      // left, or else after the tick that parked.
       arm_sc26_keepalive(context);
     }
   }
