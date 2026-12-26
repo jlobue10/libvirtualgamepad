@@ -6,7 +6,8 @@ the tick, arming, the take-time clock stamp (mark_sc26_report_taken), the
 sequence numbering, and the report pump helpers run as written in
 driver.cpp against a pump fake with the production take order. That includes
 the pacing of state reports: while the worker runs, only the tick sends them
-(sc26_holds_state), so a client's packet timing never reaches the wire.
+(sc26_holds_state), so a client's packet timing never reaches the wire, and
+the touch path (submit_touch_state) keeps a pad's last MOVE ahead of the lift.
 Pass --baseline to compare against the checked-out commit before local edits.
 """
 import pathlib
@@ -53,6 +54,7 @@ using NTSTATUS=int; struct LARGE_INTEGER{long long QuadPart;};
 #define STATUS_SUCCESS 0
 #define STATUS_DEVICE_NOT_READY (-1)
 #define STATUS_INVALID_PARAMETER (-2)
+#define STATUS_NOT_SUPPORTED (-3)
 #define NT_SUCCESS(s) ((s)==0)
 struct HID_XFER_PACKET{PUCHAR reportBuffer; ULONG reportBufferLen; UCHAR reportId;};
 int batteries_enqueued=0,states_enqueued=0,submitted=0; NTSTATUS vhf_submit_status=0; UCHAR last_submitted_id=0;
@@ -66,10 +68,11 @@ namespace lvg { constexpr int k_max_controllers=2;
 namespace driver {
  enum class report_kind {continuous,transition,aside};
  struct report_buffer {std::uint8_t data[64]; std::uint32_t length; std::uint8_t report_id;};
- struct sc26_state {uint64_t last_report_us=0; uint64_t last_battery_us=0;};
+ struct sc26_state {uint64_t last_report_us=0; uint64_t last_battery_us=0; int pad=0; /* a touched pad's position, 0 = not touched */};
  struct ds4_state{}; struct ds5_state{}; struct switch_state{};
  using sc26_input_report=int; struct sc26_battery_report{int value;};
- void sc26_tick(sc26_state*, uint64_t){} int encode_sc26_input(int state,sc26_state*){return state;}
+ // A touched pad shows in the report; untouched, the report is the input state.
+ void sc26_tick(sc26_state*, uint64_t){} int encode_sc26_input(int state,sc26_state* s){return s->pad?s->pad:state;}
  sc26_battery_report encode_sc26_battery(const sc26_state&){return {7};}
  constexpr std::uint8_t k_sc26_input_report_id=0x42; constexpr std::uint8_t k_sc26_battery_report_id=0x43;
  // sc26_usb.h pins the real offset (offsetof(input_report, imu_timestamp) == 30).
@@ -77,14 +80,16 @@ namespace driver {
  // The production pump's contract: transitions and asides are taken in the
  // order queued and before the latest continuous snapshot, a transition
  // supersedes a waiting snapshot, a take clears readiness, nothing is taken
- // while VHF has no read pending, and take_unless leaves a report with the
- // held id (and what is queued behind it) where it is.
+ // while VHF has no read pending, take_unless leaves a report with the
+ // held id (and what is queued behind it) where it is, and a promoted
+ // snapshot joins the back of the ordered queue.
  struct fake_pump {bool ready_=false; /* like production reset(): VHF grants the first submission too */ bool have_latest=false; report_buffer latest{}; report_buffer ordered[8]{}; int ordered_count=0;
   bool ready() const {return ready_;} void set_ready(){ready_=true;}
   bool enqueue(const void* d,ULONG len,UCHAR id,report_kind k){report_buffer b{};assert(len<=sizeof(b.data));memcpy(b.data,d,len);b.length=len;b.report_id=id;
    if(k==report_kind::aside){assert(ordered_count<8);ordered[ordered_count++]=b;if(id==k_sc26_battery_report_id)++batteries_enqueued;}
    else if(k==report_kind::transition){assert(ordered_count<8);have_latest=false;ordered[ordered_count++]=b;if(id==k_sc26_input_report_id)++states_enqueued;}
    else{latest=b;have_latest=true;if(id==k_sc26_input_report_id)++states_enqueued;}return true;}
+  bool promote_latest_to_transition(){if(!have_latest)return true;assert(ordered_count<8);have_latest=false;ordered[ordered_count++]=latest;return true;}
   report_buffer in_flight_{};
   // Like the production pump: the taken report lives in pump-owned storage VHF may read after submit.
   report_buffer* take(){if(!ready_)return nullptr;
@@ -114,7 +119,11 @@ void unlock_context(device_context* c){assert(locked);locked=false;
  if(inspect_release){protected_release=c->controllers[0].submits_in_flight>0 && c->controllers[1].submits_in_flight>0;inspect_release=false;}}
 bool SetWaitableTimer(HANDLE,LARGE_INTEGER* d,int,void*,void*,int){timer_due=d->QuadPart;++arms;return true;}
 void arm_sc26_keepalive(device_context *const context) noexcept;
-int submit_profile_report(device_context*,controller_slot&){++submitted;return 0;}
+// Counted only, unless a block installs the production pump entry to follow a report onto the wire.
+std::function<NTSTATUS(controller_slot&,lvg::driver::report_kind)> profile_report;
+int submit_profile_report(device_context*,controller_slot& s,lvg::driver::report_kind k=lvg::driver::report_kind::continuous){
+ if(profile_report)return profile_report(s,k);
+ ++submitted;return 0;}
 // submit_motion_state scaffolding: the fold always applies; the slot is the SC26 one.
 using WDFFILEOBJECT=void*; int lifetime_locks=0;
 void lock_lifetime(device_context*){++lifetime_locks;} void unlock_lifetime(device_context*){--lifetime_locks;}
@@ -122,10 +131,19 @@ NTSTATUS begin_state_update(device_context* c,WDFFILEOBJECT,int id,controller_sl
 int pumped_asides=0;
 NTSTATUS pump_report(device_context*,controller_slot&,const void*,ULONG,UCHAR id,lvg::driver::report_kind k){
  assert(id==lvg::driver::k_sc26_battery_report_id&&k==lvg::driver::report_kind::aside);++pumped_asides;return 0;}
-namespace lvg { enum class profile {xbox_360,dualshock_4,dualsense,switch_pro,steam_controller};
+namespace lvg { enum class profile {xbox_360,steam_controller,dualshock_4,dualsense,switch_pro}; // is_steam_controller: 1
+ // PRODUCTION_TOUCH_EVENTS
+ struct touch_state_request {int controller_id; std::uint8_t event_type; int position;};
  struct motion_state_request {int controller_id;};
  struct battery_state_request {int controller_id;};
  namespace driver {
+  bool apply_ds4_touch(const touch_state_request&,ds4_state*){return true;}
+  bool apply_ds5_touch(const touch_state_request&,ds5_state*){return true;}
+  // Like production: a lift clears the contact, and a move never creates one.
+  bool apply_sc26_touch(const touch_state_request& r,sc26_state* s){const auto e=static_cast<touch_event>(r.event_type);
+   if(e==touch_event::up||e==touch_event::cancel||e==touch_event::cancel_all){s->pad=0;return true;}
+   if(e!=touch_event::down&&!s->pad)return false;
+   s->pad=r.position;return true;}
   bool apply_ds4_motion(const motion_state_request&,ds4_state*){return true;}
   bool apply_ds5_motion(const motion_state_request&,ds5_state*){return true;}
   bool apply_switch_motion(const motion_state_request&,switch_state*){return true;}
@@ -352,6 +370,58 @@ int main(){int failures=0;
   check(queue(34,report_kind::aside,battery_id) && submitted==6 && last_submitted_id==state_id && first_int(s.pump.in_flight_)==42
         && !s.sc26_report_owed && s.submits_in_flight==0 && s.sc26.last_report_us==10158000,
         "the owed state report follows when that submit returns");}
+ {// The last MOVE before a lift. A pad MOVE waits for the tick as the continuous snapshot, and
+  // the lift, a transition, would supersede it when it arrives before that tick: the end of a
+  // swipe never reached Steam. The touch path as written queues the MOVE ahead of the lift.
+  using lvg::driver::report_kind; using lvg::touch_event; const UCHAR state_id=lvg::driver::k_sc26_input_report_id;
+  device_context t; auto& s=t.controllers[0]; t.controllers[1].state=slot_state::empty;
+  // submit_profile_report's Steam Controller branch: encode the state as it is, queue it, submit what may be taken.
+  profile_report=[&](controller_slot& slot,report_kind kind){
+   lock_context(&t);const int report=lvg::driver::encode_sc26_input(slot.last_input,&slot.sc26);VHFHANDLE vhf=nullptr;
+   const auto st=pump_report_locked(&t,slot,&report,sizeof(report),state_id,kind,&vhf);unlock_context(&t);
+   return NT_SUCCESS(st)&&vhf!=nullptr?submit_taken(&t,slot,vhf):st;};
+  auto touch=[&](uint64_t at,touch_event event,int position){clock_us=at;lvg::touch_state_request r{0,(std::uint8_t)event,position};return NT_SUCCESS(submit_touch_state(&t,nullptr,r));};
+  // A tick, and VHF asking for the next report after the one it sent.
+  auto tick=[&](uint64_t at){clock_us=at;sc26_keepalive_tick(&t);evt_vhf_ready_for_next_report(&s);};
+  auto sent=[&](int count,int value,uint64_t at){return submitted==count && last_submitted_id==state_id && (int)s.pump.in_flight_.data[0]==value && s.sc26.last_report_us==at;};
+  const uint64_t b=20000000;s.pump.set_ready();clock_us=b;s.sc26.last_report_us=b;s.sc26.last_battery_us=b;submitted=0;
+  check(touch(b+200,touch_event::down,70) && submitted==0 && s.pump.ordered_count==1,"a pad touch waits for the tick");
+  tick(b+4000);check(sent(1,70,b+4000),"and leaves on it");
+  check(touch(b+5000,touch_event::move,77) && submitted==1 && s.pump.have_latest && s.pump.ordered_count==0,"a MOVE waits for the tick as the latest snapshot");
+  check(touch(b+6000,touch_event::up,0) && submitted==1 && s.pump.ordered_count==2 && !s.pump.have_latest,
+        "an UP inside the same tick interval queues the waiting MOVE ahead of itself");
+  tick(b+8000);check(sent(2,77,b+8000) && s.pump.ordered_count==1,"MOVE then UP inside one tick interval: the MOVE leaves first");
+  tick(b+12000);check(sent(3,42,b+12000) && s.pump.ordered_count==0,"and the UP on the following tick");
+  tick(b+16000);check(sent(4,42,b+16000),"then the lifted state repeats on the cadence");
+  // The MOVE already left on its tick: nothing is waiting, nothing is promoted.
+  std::ignore=touch(b+16200,touch_event::down,80);tick(b+20000);
+  std::ignore=touch(b+21000,touch_event::move,81);tick(b+24000);
+  check(sent(6,81,b+24000) && !s.pump.have_latest,"a MOVE that met its tick has left");
+  check(touch(b+25000,touch_event::up,0) && submitted==6 && s.pump.ordered_count==1 && !s.pump.have_latest,"an UP with no MOVE waiting queues only itself");
+  tick(b+28000);check(sent(7,42,b+28000) && s.pump.ordered_count==0,"and is the next report");
+  // The other lifts keep the MOVE too.
+  std::ignore=touch(b+28200,touch_event::down,82);tick(b+32000);std::ignore=touch(b+33000,touch_event::move,83);
+  check(touch(b+34000,touch_event::cancel,0) && s.pump.ordered_count==2,"a cancelled contact keeps its last MOVE");
+  tick(b+36000);check(sent(9,83,b+36000),"which leaves first");tick(b+40000);
+  std::ignore=touch(b+40200,touch_event::down,84);tick(b+44000);std::ignore=touch(b+45000,touch_event::move,85);
+  check(touch(b+46000,touch_event::cancel_all,0) && s.pump.ordered_count==2,"cancelling every contact keeps the last MOVE");
+  tick(b+48000);check(sent(12,85,b+48000),"which leaves first too");tick(b+52000);
+  check(submitted==13 && s.pump.ordered_count==0,"and the cancel follows");
+  // Only a lift promotes: a touch DOWN carries the whole state itself.
+  clock_us=b+53000;std::ignore=profile_report(s,report_kind::continuous);
+  check(s.pump.have_latest && touch(b+53500,touch_event::down,86) && s.pump.ordered_count==1 && !s.pump.have_latest,"a touch DOWN still supersedes a waiting snapshot");
+  tick(b+56000);check(sent(14,86,b+56000),"and is the next report");
+  // A MOVE that waits for VHF's read instead of the tick (nobody reads, the worker parked) is kept the same way.
+  t.sc26_timer_parked=true;s.pump.ready_=false;
+  check(touch(b+57000,touch_event::move,87) && touch(b+58000,touch_event::up,0) && submitted==14 && s.pump.ordered_count==2,
+        "without a reader the waiting MOVE is queued ahead of the UP too");
+  clock_us=b+60000;evt_vhf_ready_for_next_report(&s);check(sent(15,87,b+60000) && !t.sc26_timer_parked,"the reader's return sends the MOVE");
+  evt_vhf_ready_for_next_report(&s);tick(b+64000);check(sent(16,42,b+64000) && s.pump.ordered_count==0,"and the UP follows a tick later");
+  // Other profiles carry touch inside every report and are left as they were.
+  s.selected_profile=(int)lvg::profile::dualsense;s.pump.ready_=false;
+  std::ignore=profile_report(s,report_kind::continuous);
+  check(s.pump.have_latest && touch(b+65000,touch_event::up,0) && s.pump.ordered_count==1 && !s.pump.have_latest,"another profile's lift supersedes the snapshot as before");
+  profile_report=nullptr;}
  c.sc26_keepalive_thread=(void*)1;joining=&c;start_sc26_keepalive(&c);
  check(c.sc26_timer_running,"exiting worker cannot clear replacement worker's running flag");
  {// D14-01: with a running worker a motion sample is folded and carried by the next tick;
@@ -411,6 +481,12 @@ if '--baseline' not in sys.argv and '&vhf, true, start_keepalive);' not in sourc
     raise SystemExit('FAIL: the input state that starts the keep-alive worker must send its report at once')
 prefix = prefix.replace('// PRODUCTION_TIMING_CONSTANTS', '\n'.join(
     constant(name) for name in ('k_sc26_tick_ms', 'k_sc26_resend_after_us', 'k_sc26_battery_period_us')))
+# The touch events are the protocol's own, so the lifts the touch path names cannot drift from it.
+touch_events = re.search(r'enum class touch_event : std::uint8_t \{[^}]*\};',
+                         (ROOT/'include/libvirtualgamepad/protocol.h').read_text())
+if touch_events is None:
+    raise ValueError('Protocol touch events not found')
+prefix = prefix.replace('// PRODUCTION_TOUCH_EVENTS', touch_events.group(0))
 with tempfile.TemporaryDirectory(prefix='sc26-keepalive-') as directory:
     work = pathlib.Path(directory)
     motion = function('[[nodiscard]] NTSTATUS submit_motion_state(\n  device_context *const context,\n'
@@ -419,7 +495,10 @@ with tempfile.TemporaryDirectory(prefix='sc26-keepalive-') as directory:
     battery = function('[[nodiscard]] NTSTATUS submit_battery_state(\n  device_context *const context,\n'
                        '  const WDFFILEOBJECT owner,\n  const lvg::battery_state_request &request) noexcept')
     battery = battery.replace('slot->selected_profile == lvg::profile::', 'slot->selected_profile == (int)lvg::profile::')
-    (work/'test.cpp').write_text(prefix+'\n'.join(map(function, signatures))+'\n'+motion+'\n'+battery+suffix)
+    touch = function('[[nodiscard]] NTSTATUS submit_touch_state(\n  device_context *const context,\n'
+                     '  const WDFFILEOBJECT owner,\n  const lvg::touch_state_request &request) noexcept')
+    touch = re.sub(r'slot->selected_profile ([=!]=) lvg::profile::', r'slot->selected_profile \1 (int)lvg::profile::', touch)
+    (work/'test.cpp').write_text(prefix+'\n'.join(map(function, signatures))+'\n'+motion+'\n'+battery+'\n'+touch+suffix)
     sanitize = [] if sys.platform == 'win32' else ['-fsanitize=address,undefined']
     subprocess.run(['g++','-std=c++17','-Wall','-Wextra',*sanitize,
                     str(work/'test.cpp'),'-o',str(work/'test')],check=True)

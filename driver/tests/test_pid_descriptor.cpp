@@ -1917,6 +1917,60 @@ int main() {
   }
 
   {
+    // A touch pad's last position before the lift. The lift is a transition
+    // and supersedes a waiting snapshot; promoting the snapshot first keeps
+    // it, in order, ahead of the lift.
+    report_pump pump;
+    pump.reset();
+    report_buffer out {};
+    const std::uint8_t move[2] = {0x42, 10};
+    const std::uint8_t lift[2] = {0x42, 99};
+    const std::uint8_t aside[2] = {0x44, 3};
+
+    check(pump.promote_latest_to_transition() && pump.empty(), "nothing waiting: nothing is promoted");
+    check(pump.enqueue(move, sizeof(move), 0x42, report_kind::continuous), "last move queued");
+    check(pump.enqueue(lift, sizeof(lift), 0x42, report_kind::transition), "lift queued");
+    pump.set_ready();
+    check(take_report(pump, out) && out.data[1] == 99, "without promotion the lift supersedes the move");
+    pump.set_ready();
+    check(!take_report(pump, out), "and the move is gone");
+    // The snapshot that was taken is no longer waiting, whatever its buffer still holds.
+    check(pump.enqueue(move, sizeof(move), 0x42, report_kind::continuous), "a move queued");
+    check(take_report(pump, out) && out.data[1] == 10, "and sent");
+    check(pump.promote_latest_to_transition() && pump.empty() && pump.transitions_waiting() == 0,
+          "a snapshot already sent is not promoted");
+
+    check(pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside), "aside queued first");
+    check(pump.enqueue(move, sizeof(move), 0x42, report_kind::continuous), "last move queued again");
+    check(pump.promote_latest_to_transition() && pump.transitions_waiting() == 2, "the move is promoted behind the aside");
+    check(pump.promote_latest_to_transition() && pump.transitions_waiting() == 2, "a second promotion finds nothing waiting");
+    check(pump.enqueue(lift, sizeof(lift), 0x42, report_kind::transition) && pump.transitions_waiting() == 3, "lift queued behind it");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x44, "the aside keeps its place");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x42 && out.length == sizeof(move) && out.data[1] == 10,
+          "the promoted move goes before the lift");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x42 && out.data[1] == 99, "then the lift");
+    pump.set_ready();
+    check(!take_report(pump, out) && pump.empty(), "and nothing is sent twice");
+
+    // A promoted snapshot is a queued transition like any other: a full queue
+    // gives up its oldest entry for it, and the promotion says so.
+    pump.reset();
+    for (int i = 0; i < k_transition_capacity; ++i) {
+      const std::uint8_t edge[2] = {0x42, static_cast<std::uint8_t>(100 + i)};
+      std::ignore = pump.enqueue(edge, sizeof(edge), 0x42, report_kind::transition);
+    }
+    check(pump.enqueue(move, sizeof(move), 0x42, report_kind::continuous), "a move behind a full queue");
+    check(!pump.promote_latest_to_transition() && pump.transitions_waiting() == k_transition_capacity &&
+            pump.dropped_transitions() == 1,
+          "promotion into a full queue drops the oldest and reports it");
+    pump.set_ready();
+    check(take_report(pump, out) && out.data[1] == 101, "the second-oldest edge is now first");
+  }
+
+  {
     // A stalled consumer must not be able to strand a button down. When the
     // queue fills, the oldest transition is dropped, so a lost press whose
     // release is still queued reads as released rather than held.

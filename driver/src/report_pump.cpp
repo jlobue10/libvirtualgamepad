@@ -125,6 +125,15 @@ bool report_pump::enqueue(
   }
 }
 
+bool report_pump::promote_latest_to_transition() noexcept {
+  if (!have_latest_) {
+    return true;
+  }
+  // enqueue() copies out of latest_ into the ordered queue and, for a
+  // transition, marks the snapshot as no longer waiting.
+  return enqueue(latest_.data, latest_.length, latest_.report_id, report_kind::transition);
+}
+
 void report_pump::set_ready() noexcept {
   ready_ = true;
 }

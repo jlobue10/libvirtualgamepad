@@ -60,6 +60,13 @@ class report_pump {
   // report is a transition, the new report itself when it is an aside.
   bool enqueue(const void *data, std::uint32_t length, std::uint8_t report_id, report_kind kind) noexcept;
 
+  // Moves a waiting continuous snapshot to the back of the ordered queue, as
+  // a transition, so that the transition the caller queues next follows it
+  // instead of superseding it. For a snapshot whose content that transition
+  // erases: a Steam Controller pad's last position before the lift. Returns
+  // what enqueue would for a transition, and true when nothing was waiting.
+  bool promote_latest_to_transition() noexcept;
+
   // Marks VHF able to accept another report.
   void set_ready() noexcept;
 

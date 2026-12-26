@@ -1164,6 +1164,18 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
                               : is_steam_controller(slot->selected_profile)
                                   ? lvg::driver::apply_sc26_touch(request, &slot->sc26)
                                   : false);
+  const auto touch_event = static_cast<lvg::touch_event>(request.event_type);
+  // A Steam Controller pad's last MOVE may still be waiting as the continuous
+  // snapshot, for the keep-alive tick (up to 4 ms, see sc26_holds_state) or
+  // for VHF's next read. The lift report queued below would supersede it, and
+  // the pad's last position, the end of the travel Steam's trackball turns
+  // into momentum, would never be on the wire. Queue it ahead of the lift: it
+  // leaves first, the lift on the following tick.
+  if (applied && is_steam_controller(slot->selected_profile) &&
+      (touch_event == lvg::touch_event::up || touch_event == lvg::touch_event::cancel ||
+       touch_event == lvg::touch_event::cancel_all)) {
+    std::ignore = slot->pump.promote_latest_to_transition();
+  }
   unlock_context(context);
 
   if (!has_touch) {
@@ -1175,7 +1187,6 @@ void evt_vhf_ready_for_next_report(PVOID vhf_client_context) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  const auto touch_event = static_cast<lvg::touch_event>(request.event_type);
   const auto kind = touch_event == lvg::touch_event::move || touch_event == lvg::touch_event::hover
                       ? lvg::driver::report_kind::continuous
                       : lvg::driver::report_kind::transition;
