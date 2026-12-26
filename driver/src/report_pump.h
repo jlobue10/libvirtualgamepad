@@ -102,6 +102,10 @@ class report_pump {
     return transition_count_;
   }
 
+  // True when a transition is queued, not counting asides: the next report
+  // about controller state is already decided, and it is not the snapshot.
+  [[nodiscard]] bool transition_queued() const noexcept;
+
   // Transitions evicted from the full ordered queue to admit a newer
   // transition. Asides never count: one that finds the queue full is dropped
   // in place of a transition, and one a transition evicts is regenerated.

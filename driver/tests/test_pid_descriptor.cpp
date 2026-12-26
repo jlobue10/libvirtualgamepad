@@ -1971,6 +1971,52 @@ int main() {
   }
 
   {
+    // Whether the next report about controller state is already decided: a
+    // queued transition says yes, asides, replies and the snapshot do not.
+    report_pump pump;
+    pump.reset();
+    report_buffer out {};
+    const std::uint8_t state[2] = {0x42, 1};
+    const std::uint8_t edge[2] = {0x42, 2};
+    const std::uint8_t aside[2] = {0x44, 3};
+    const std::uint8_t reply[2] = {0x21, 4};
+
+    check(!pump.transition_queued(), "an empty pump has no transition queued");
+    check(pump.enqueue(state, sizeof(state), 0x42, report_kind::continuous) && !pump.transition_queued(),
+          "a snapshot is not a queued transition");
+    check(pump.enqueue(reply, sizeof(reply), 0x21, report_kind::priority) && !pump.transition_queued(),
+          "nor is a reply");
+    check(pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside) && !pump.transition_queued() &&
+            pump.transitions_waiting() == 1,
+          "nor is an aside, though it waits in the ordered queue");
+    check(pump.promote_latest_to_transition() && pump.transition_queued(), "a promoted snapshot is");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x21 && pump.transition_queued(), "taking the reply leaves it queued");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x44 && pump.transition_queued(), "so does taking the aside ahead of it");
+    pump.set_ready();
+    check(take_report(pump, out) && out.report_id == 0x42 && !pump.transition_queued(), "taking it leaves none");
+    check(pump.enqueue(edge, sizeof(edge), 0x42, report_kind::transition) &&
+            pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside) && pump.transition_queued(),
+          "an edge with an aside behind it is found");
+    // The ring wraps: fill it with asides around one edge and look again.
+    pump.reset();
+    for (int i = 0; i < k_transition_capacity - 1; ++i) {
+      std::ignore = pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside);
+    }
+    for (int i = 0; i < k_transition_capacity - 3; ++i) {
+      pump.set_ready();
+      std::ignore = take_report(pump, out);
+    }
+    for (int i = 0; i < 4; ++i) {
+      std::ignore = pump.enqueue(aside, sizeof(aside), 0x44, report_kind::aside);
+    }
+    check(!pump.transition_queued() && pump.transitions_waiting() == 6, "asides across the ring's end do not count");
+    check(pump.enqueue(edge, sizeof(edge), 0x42, report_kind::transition) && pump.transition_queued(),
+          "an edge behind them, past the ring's end, does");
+  }
+
+  {
     // A stalled consumer must not be able to strand a button down. When the
     // queue fills, the oldest transition is dropped, so a lost press whose
     // release is still queued reads as released rather than held.

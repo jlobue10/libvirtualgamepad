@@ -2170,8 +2170,16 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
       if (!resend_due && !battery_due) {
         continue;
       }
+      // The tick's own snapshot is this tick's state report only when no edge
+      // is queued. With one queued, the edge is the report (now, or owed
+      // behind an aside), and a snapshot encoded here would only be left over
+      // in the pump: the next lift would promote it as if it were a pad MOVE
+      // (submit_touch_state), a repeated position and a lift one tick late. A
+      // real update that arrived after the edge is in the pump already and
+      // stays there.
+      const bool snapshot_due = resend_due && !slot.pump.transition_queued();
       lvg::driver::sc26_input_report report {};
-      if (resend_due) {
+      if (snapshot_due) {
         lvg::driver::sc26_tick(&slot.sc26, now);
         report = lvg::driver::encode_sc26_input(slot.last_input, &slot.sc26);
       }
@@ -2181,7 +2189,7 @@ bool sc26_keepalive_tick(device_context *const context) noexcept {
       // edge that waited for this tick goes first, the snapshot just encoded
       // otherwise. A battery-only tick leaves queued state reports alone.
       const auto status = pump_report_locked(context, slot,
-        resend_due ? &report : nullptr, resend_due ? static_cast<ULONG>(sizeof(report)) : 0,
+        snapshot_due ? &report : nullptr, snapshot_due ? static_cast<ULONG>(sizeof(report)) : 0,
         lvg::driver::k_sc26_input_report_id, lvg::driver::report_kind::continuous,
         &item.vhf, false, resend_due);
       if (NT_SUCCESS(status) && resend_due &&

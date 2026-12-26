@@ -81,19 +81,21 @@ namespace driver {
  // order queued and before the latest continuous snapshot, a transition
  // supersedes a waiting snapshot, a take clears readiness, nothing is taken
  // while VHF has no read pending, take_unless leaves a report with the
- // held id (and what is queued behind it) where it is, and a promoted
- // snapshot joins the back of the ordered queue.
- struct fake_pump {bool ready_=false; /* like production reset(): VHF grants the first submission too */ bool have_latest=false; report_buffer latest{}; report_buffer ordered[8]{}; int ordered_count=0;
+ // held id (and what is queued behind it) where it is, a promoted
+ // snapshot joins the back of the ordered queue, and transition_queued
+ // does not count asides.
+ struct fake_pump {bool ready_=false; /* like production reset(): VHF grants the first submission too */ bool have_latest=false; report_buffer latest{}; report_buffer ordered[8]{}; bool ordered_aside[8]{}; int ordered_count=0;
   bool ready() const {return ready_;} void set_ready(){ready_=true;}
   bool enqueue(const void* d,ULONG len,UCHAR id,report_kind k){report_buffer b{};assert(len<=sizeof(b.data));memcpy(b.data,d,len);b.length=len;b.report_id=id;
-   if(k==report_kind::aside){assert(ordered_count<8);ordered[ordered_count++]=b;if(id==k_sc26_battery_report_id)++batteries_enqueued;}
-   else if(k==report_kind::transition){assert(ordered_count<8);have_latest=false;ordered[ordered_count++]=b;if(id==k_sc26_input_report_id)++states_enqueued;}
+   if(k==report_kind::aside){assert(ordered_count<8);ordered_aside[ordered_count]=true;ordered[ordered_count++]=b;if(id==k_sc26_battery_report_id)++batteries_enqueued;}
+   else if(k==report_kind::transition){assert(ordered_count<8);have_latest=false;ordered_aside[ordered_count]=false;ordered[ordered_count++]=b;if(id==k_sc26_input_report_id)++states_enqueued;}
    else{latest=b;have_latest=true;if(id==k_sc26_input_report_id)++states_enqueued;}return true;}
-  bool promote_latest_to_transition(){if(!have_latest)return true;assert(ordered_count<8);have_latest=false;ordered[ordered_count++]=latest;return true;}
+  bool promote_latest_to_transition(){if(!have_latest)return true;assert(ordered_count<8);have_latest=false;ordered_aside[ordered_count]=false;ordered[ordered_count++]=latest;return true;}
+  bool transition_queued() const {for(int i=0;i<ordered_count;++i)if(!ordered_aside[i])return true;return false;}
   report_buffer in_flight_{};
   // Like the production pump: the taken report lives in pump-owned storage VHF may read after submit.
   report_buffer* take(){if(!ready_)return nullptr;
-   if(ordered_count){in_flight_=ordered[0];for(int i=1;i<ordered_count;++i)ordered[i-1]=ordered[i];--ordered_count;ready_=false;return &in_flight_;}
+   if(ordered_count){in_flight_=ordered[0];for(int i=1;i<ordered_count;++i){ordered[i-1]=ordered[i];ordered_aside[i-1]=ordered_aside[i];}--ordered_count;ready_=false;return &in_flight_;}
    if(have_latest){in_flight_=latest;have_latest=false;ready_=false;return &in_flight_;}return nullptr;}
   report_buffer* take_unless(std::uint8_t held){if(!ready_)return nullptr;
    const report_buffer* next=ordered_count?&ordered[0]:have_latest?&latest:nullptr;
@@ -188,6 +190,7 @@ int main(){int failures=0;
        "battery period elapsed: the aside is queued and taken even without a state resend");
  check(c.controllers[1].sc26.last_report_us==clock_us && c.controllers[1].sc26_wire_sequence==1,
        "a battery aside neither moves the keep-alive clock nor consumes a wire sequence number");
+ check(!c.controllers[1].pump.have_latest,"a battery-only tick queues no state snapshot");
  c.controllers[1].pump.ready_=false;arms=0;timer_due=0;sc26_keepalive_tick(&c);
  check(arms==0 && c.sc26_timer_parked && c.sc26_timer_running,"no reader on any controller parks the timer instead of re-arming it");
  lock_context(&c);arm_sc26_keepalive(&c);unlock_context(&c);
@@ -449,6 +452,20 @@ int main(){int failures=0;
         "without a reader the waiting MOVE is queued ahead of the UP too");
   clock_us=b+64000;evt_vhf_ready_for_next_report(&s);check(sent(15,87,b+64000) && !t.sc26_timer_parked,"the reader's return sends the MOVE");
   evt_vhf_ready_for_next_report(&s);tick(b+68000);check(sent(16,42,b+68000) && s.pump.ordered_count==0,"and the UP follows a tick later");
+  // A tap: no MOVE between DOWN and UP. The tick that sends the DOWN queues no snapshot of its own
+  // (the edge is its report), so nothing is left for the lift to promote as if it were a MOVE.
+  int queued=states_enqueued;
+  check(touch(b+68200,touch_event::down,90) && s.pump.ordered_count==1 && states_enqueued==queued+1,"a tap's DOWN waits for the tick");
+  tick(b+72000);check(sent(17,90,b+72000) && !s.pump.have_latest && states_enqueued==queued+1,"the tick that sends an edge queues no snapshot of its own");
+  check(touch(b+73000,touch_event::up,0) && s.pump.ordered_count==1 && submitted==17,"so the UP of a tap has nothing to promote");
+  tick(b+76000);check(sent(18,42,b+76000) && s.pump.ordered_count==0,"a tap is exactly DOWN and UP on consecutive ticks");
+  // A MOVE that arrived behind a queued edge is not the tick's snapshot: it stays, and the lift keeps it.
+  std::ignore=touch(b+76200,touch_event::down,91);std::ignore=touch(b+77000,touch_event::move,92);queued=states_enqueued;
+  tick(b+80000);check(sent(19,91,b+80000) && s.pump.have_latest && (int)s.pump.latest.data[0]==92 && states_enqueued==queued,"a tick that sends an edge leaves a MOVE waiting behind it alone");
+  check(touch(b+81000,touch_event::up,0) && s.pump.ordered_count==2,"and the lift queues that MOVE ahead of itself");
+  tick(b+84000);check(sent(20,92,b+84000),"the MOVE leaves on the next tick");
+  tick(b+88000);check(sent(21,42,b+88000) && s.pump.ordered_count==0,"and the UP on the one after");
+  queued=states_enqueued;tick(b+92000);check(sent(22,42,b+92000) && states_enqueued==queued+1,"with no edge queued the tick sends its own snapshot again");
   // Other profiles carry touch inside every report and are left as they were.
   s.selected_profile=(int)lvg::profile::dualsense;s.pump.ready_=false;s.pump.have_latest=false;
   std::ignore=profile_report(s,report_kind::continuous);

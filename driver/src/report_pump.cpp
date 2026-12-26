@@ -57,6 +57,15 @@ report_kind report_pump::classify(
   return discrete_change ? report_kind::transition : report_kind::continuous;
 }
 
+bool report_pump::transition_queued() const noexcept {
+  for (std::uint8_t i = 0; i < transition_count_; ++i) {
+    if (!transition_aside_[(transition_head_ + i) % k_transition_capacity]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool report_pump::enqueue(
   const void *const data,
   const std::uint32_t length,
