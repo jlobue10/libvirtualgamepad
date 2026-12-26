@@ -73,6 +73,9 @@
     <OutDir>$(ProjectDir)..\build\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(ProjectDir)..\build\obj\$(Platform)\$(Configuration)\</IntDir>
     <EnableTestSign>false</EnableTestSign>
+    <LvgEnableKeyboardMouseSource Condition="'$(LvgEnableKeyboardMouseSource)' == ''">true</LvgEnableKeyboardMouseSource>
+    <LvgKeyboardMouseVendorId Condition="'$(LvgKeyboardMouseVendorId)' == ''">0</LvgKeyboardMouseVendorId>
+    <LvgKeyboardMouseProductId Condition="'$(LvgKeyboardMouseProductId)' == ''">0</LvgKeyboardMouseProductId>
     <ExternalIncludePath>$(WDKContentRoot)Include\wdf\umdf\$(UMDF_VERSION_MAJOR).$(UMDF_VERSION_MINOR);$(ExternalIncludePath)</ExternalIncludePath>
   </PropertyGroup>
 
@@ -88,34 +91,50 @@
       <AdditionalOptions>/permissive- /Zc:__cplusplus %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>VhfUm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>VhfUm.lib;cfgmgr32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(WindowsSdkDir)Lib\$(TargetPlatformVersion)\um\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
 
+  <ItemDefinitionGroup Condition="'$(LvgEnableKeyboardMouseSource)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>LVG_ENABLE_KEYBOARD_MOUSE_SOURCE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
   <ItemGroup>
+    <ClCompile Include="src\keyboard_mouse.cpp" Condition="'$(LvgEnableKeyboardMouseSource)' == 'true'" />
     <ClCompile Include="src\driver.cpp" />
     <ClCompile Include="src\dualsense.cpp" />
     <ClCompile Include="src\dualshock4.cpp" />
     <ClCompile Include="src\pid_ff.cpp" />
     <ClCompile Include="src\profile.cpp" />
     <ClCompile Include="src\report_pump.cpp" />
+    <ClCompile Include="src\steam_controller.cpp" />
     <ClCompile Include="src\switch_pro.cpp" />
     <ClCompile Include="src\xbox_one.cpp" />
     <ClCompile Include="src\xbox_series.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\include\libvirtualgamepad\protocol.h" />
+    <ClInclude Include="..\include\libvirtualgamepad\sc26_usb.h" />
     <ClInclude Include="src\dualsense.h" />
     <ClInclude Include="src\dualshock4.h" />
     <ClInclude Include="src\pid_ff.h" />
     <ClInclude Include="src\profile.h" />
+    <ClInclude Include="src\keyboard_mouse_native.h" />
+    <ClInclude Include="src\keyboard_mouse.h" />
+    <ClInclude Include="..\include\libvirtualgamepad\keyboard_mouse.h" />
+    <ClInclude Include="..\include\libvirtualgamepad\keyboard_mouse_control.h" />
+    <None Include="src\keyboard_mouse_native.inc" />
     <ClInclude Include="src\report_pump.h" />
+    <ClInclude Include="src\steam_controller.h" />
     <ClInclude Include="src\switch_pro.h" />
     <ClInclude Include="src\xbox_one.h" />
     <ClInclude Include="src\xbox_series.h" />
     <None Include="VibeshineVhfGamepad.inf.in" />
   </ItemGroup>
 
+  <Import Project="MouseIdentity.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

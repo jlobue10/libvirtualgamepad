@@ -5,30 +5,160 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include "hid_feature.h"
 
 // Our DualSense USB contract. Native hosts distinguish USB from Bluetooth by
 // feature 0x85 (page FF00, usage 2D, count 2), even when VID/PID match.
 namespace lvg::ds5_usb {
 inline constexpr std::uint8_t report_descriptor[] = {
-  0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,
-  0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06,
-  0x00, 0xff, 0x09, 0x20, 0x95, 0x01, 0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,
-  0x35, 0x00, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x65, 0x00, 0x05,
-  0x09, 0x19, 0x01, 0x29, 0x0f, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06,
-  0x00, 0xff, 0x09, 0x21, 0x75, 0x01, 0x95, 0x0d, 0x81, 0x02, 0x09, 0x22, 0x15, 0x00, 0x26, 0xff,
-  0x00, 0x75, 0x08, 0x95, 0x34, 0x81, 0x02, 0x85, 0x02, 0x09, 0x23, 0x95, 0x2f, 0x91, 0x02, 0x85,
-  0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02, 0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02, 0x85,
-  0x09, 0x09, 0x24, 0x95, 0x13, 0xb1, 0x02, 0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02, 0x85,
-  0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02, 0x85,
-  0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02, 0x85,
-  0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02, 0x85,
-  0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02, 0x85,
-  0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02, 0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02, 0x85,
-  0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02, 0x85,
-  0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf2, 0x09, 0x32, 0x95, 0x0f, 0xb1, 0x02, 0x85,
-  0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02, 0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, 0xc0,
+  0x05, 0x01,        // Usage Page (Generic Desktop Ctrls)
+  0x09, 0x05,        // Usage (Game Pad)
+  0xa1, 0x01,        // Collection (Application)
+  0x85, 0x01,        //   Report ID (1)
+  0x09, 0x30,        //   Usage (X)
+  0x09, 0x31,        //   Usage (Y)
+  0x09, 0x32,        //   Usage (Z)
+  0x09, 0x35,        //   Usage (Rz)
+  0x09, 0x33,        //   Usage (Rx)
+  0x09, 0x34,        //   Usage (Ry)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x26, 0xff, 0x00,  //   Logical Maximum (255)
+  0x75, 0x08,        //   Report Size (8)
+  0x95, 0x06,        //   Report Count (6)
+  0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
+  0x06, 0x00, 0xff,  //   Usage Page (Vendor Defined 0xFF00)
+  0x09, 0x20,        //   Usage (0x20)
+  0x95, 0x01,        //   Report Count (1)
+  0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
+  0x05, 0x01,        //   Usage Page (Generic Desktop Ctrls)
+  0x09, 0x39,        //   Usage (Hat switch)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x07,        //   Logical Maximum (7)
+  0x35, 0x00,        //   Physical Minimum (0)
+  0x46, 0x3b, 0x01,  //   Physical Maximum (315)
+  0x65, 0x14,        //   Unit (System: English Rotation, Length: Centimeter)
+  0x75, 0x04,        //   Report Size (4)
+  0x95, 0x01,        //   Report Count (1)
+  0x81, 0x42,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,Null State)
+  0x65, 0x00,        //   Unit (None)
+  0x05, 0x09,        //   Usage Page (Button)
+  0x19, 0x01,        //   Usage Minimum (0x01)
+  0x29, 0x0f,        //   Usage Maximum (0x0F)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x25, 0x01,        //   Logical Maximum (1)
+  0x75, 0x01,        //   Report Size (1)
+  0x95, 0x0f,        //   Report Count (15)
+  0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
+  0x06, 0x00, 0xff,  //   Usage Page (Vendor Defined 0xFF00)
+  0x09, 0x21,        //   Usage (0x21)
+  0x75, 0x01,        //   Report Size (1)
+  0x95, 0x0d,        //   Report Count (13)
+  0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
+  0x09, 0x22,        //   Usage (0x22)
+  0x15, 0x00,        //   Logical Minimum (0)
+  0x26, 0xff, 0x00,  //   Logical Maximum (255)
+  0x75, 0x08,        //   Report Size (8)
+  0x95, 0x34,        //   Report Count (52)
+  0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
+  0x85, 0x02,        //   Report ID (2)
+  0x09, 0x23,        //   Usage (0x23)
+  0x95, 0x2f,        //   Report Count (47)
+  0x91, 0x02,        //   Output (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x05,        //   Report ID (5)
+  0x09, 0x33,        //   Usage (0x33)
+  0x95, 0x28,        //   Report Count (40)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x08,        //   Report ID (8)
+  0x09, 0x34,        //   Usage (0x34)
+  0x95, 0x2f,        //   Report Count (47)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x09,        //   Report ID (9)
+  0x09, 0x24,        //   Usage (0x24)
+  0x95, 0x13,        //   Report Count (19)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x0a,        //   Report ID (10)
+  0x09, 0x25,        //   Usage (0x25)
+  0x95, 0x1a,        //   Report Count (26)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x20,        //   Report ID (32)
+  0x09, 0x26,        //   Usage (0x26)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x21,        //   Report ID (33)
+  0x09, 0x27,        //   Usage (0x27)
+  0x95, 0x04,        //   Report Count (4)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x22,        //   Report ID (34)
+  0x09, 0x40,        //   Usage (0x40)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x80,        //   Report ID (-128)
+  0x09, 0x28,        //   Usage (0x28)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x81,        //   Report ID (-127)
+  0x09, 0x29,        //   Usage (0x29)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x82,        //   Report ID (-126)
+  0x09, 0x2a,        //   Usage (0x2A)
+  0x95, 0x09,        //   Report Count (9)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x83,        //   Report ID (-125)
+  0x09, 0x2b,        //   Usage (0x2B)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x84,        //   Report ID (-124)
+  0x09, 0x2c,        //   Usage (0x2C)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0x85,        //   Report ID (-123)
+  0x09, 0x2d,        //   Usage (0x2D)
+  0x95, 0x02,        //   Report Count (2)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xa0,        //   Report ID (-96)
+  0x09, 0x2e,        //   Usage (0x2E)
+  0x95, 0x01,        //   Report Count (1)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xe0,        //   Report ID (-32)
+  0x09, 0x2f,        //   Usage (0x2F)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xf0,        //   Report ID (-16)
+  0x09, 0x30,        //   Usage (0x30)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xf1,        //   Report ID (-15)
+  0x09, 0x31,        //   Usage (0x31)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xf2,        //   Report ID (-14)
+  0x09, 0x32,        //   Usage (0x32)
+  0x95, 0x0f,        //   Report Count (15)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xf4,        //   Report ID (-12)
+  0x09, 0x35,        //   Usage (0x35)
+  0x95, 0x3f,        //   Report Count (63)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0x85, 0xf5,        //   Report ID (-11)
+  0x09, 0x36,        //   Usage (0x36)
+  0x95, 0x03,        //   Report Count (3)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  // Stock DualShock4/DualSense descriptors cap Feature reports at 64 bytes (1 + 63),
+  // In kernel mode (hidclass.sys), this is only a minimum buffer requirement,
+  // but user-mode VHF (VhfUm.dll) treats it as a hard allocation cap,
+  // while still forwarding larger IOCTL lengths (128 bytes).
+  // Add a dummy 128-byte (1 + 127) Feature report so VhfUm allocates enough
+  // heap space and avoids buffer overruns when zero-filling the response.
+  0x85, 0xfe,        //   Report ID (-2)
+  0x09, 0xfe,        //   Usage (0xFE)
+  0x95, 0x7f,        //   Report Count (127)
+  0xb1, 0x02,        //   Feature (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position,Non-volatile)
+  0xc0,              // End Collection
 };
 inline constexpr std::size_t report_descriptor_size = sizeof(report_descriptor);
+inline constexpr std::size_t k_ds5_usb_feature_size = lvg::calc_max_feature_report_bytes(report_descriptor);
 inline constexpr std::uint8_t calibration_id = 0x05;
 inline constexpr std::uint8_t control_id = 0x08;
 inline constexpr std::uint8_t pairing_id = 0x09;
@@ -58,7 +188,7 @@ inline constexpr std::array<std::uint8_t, 64> firmware = {
   0x03, 0x00, 0x44, 0x00, 0x08, 0x02, 0x00, 0x01,
   0x3e, 0x00, 0x00, 0x01,
   0xC1, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x90, 0x03, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00,
+  0x30, 0x06, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00,
   0x0B, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 static_assert(firmware.size() == 64);
@@ -66,6 +196,10 @@ static_assert(firmware[20] != 0 && firmware[31] == 0x01);
 // libScePad checks UpdateVersion separately from FirmwareVersion. Older
 // captured firmware (0x0154 here) requests an update in 007 First Light.
 static_assert((firmware[44] | (firmware[45] << 8)) >= 0x0390);
+// Steam reads the same LE16 UpdateVersion through SDL. Its reviewed normal
+// DualSense threshold is 0x0630; changing the build date or offset-28 word
+// does not satisfy that independent check. See DS5_USB_COMPATIBILITY.md.
+static_assert((firmware[44] | (firmware[45] << 8)) >= 0x0630);
 struct feature_state {
   // Least-significant wire octet first, unique per controller slot. The final
   // octet has the locally administered bit and no multicast bit.
@@ -81,6 +215,7 @@ inline void fill_pairing(std::uint8_t *buffer, const std::array<std::uint8_t, 6>
   buffer[7] = 0x08;
   buffer[8] = 0x25;
   buffer[9] = 0x00;
+  std::memset(buffer + 10, 0, 10);
 }
 inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
                                std::size_t capacity, const feature_state &state) noexcept {
@@ -91,8 +226,9 @@ inline std::size_t get_feature(std::uint8_t id, std::uint8_t *buffer,
     case firmware_id: length = firmware.size(); break;
     default: return 0;
   }
-  if (buffer == nullptr || capacity < length) return 0;
-  std::memset(buffer, 0, capacity);
+  const std::size_t safe_capacity = (std::min)(capacity, k_ds5_usb_feature_size);
+  if (buffer == nullptr || length == 0 || safe_capacity < length) return 0;
+  std::memset(buffer, 0, safe_capacity);
   switch (id) {
     case calibration_id: std::memcpy(buffer, calibration.data(), length); break;
     case firmware_id: std::memcpy(buffer, firmware.data(), length); break;

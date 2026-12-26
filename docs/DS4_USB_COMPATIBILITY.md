@@ -11,7 +11,7 @@ USB initialization sequence before consuming any input reports:
 
 | Property/operation | USB contract |
 | --- | --- |
-| Input / output / maximum feature length | 64 / 32 / 64 bytes, including report ID |
+| Input / output / maximum feature length (Windows VHF) | 64 / 32 / 128 bytes, including report ID |
 | Firmware feature | ID A3, page FF80, usage 43, 48 data bytes |
 | Pairing feature | ID 12, page FF02, usage 21, 15 data bytes |
 | Calibration feature | ID 02, 36 data bytes: 37 total |
@@ -21,9 +21,8 @@ USB initialization sequence before consuming any input reports:
 Keep the USB feature identities intact. A small descriptor with generic vendor
 usages can pass browser testing but fail native transport detection. Adding a
 Bluetooth feature report to increase capacity would select the wrong transport.
-The full USB descriptor already contains the larger vendor feature reports that
-give HID its 64-byte maximum. Unimplemented factory/pairing/authentication
-operations remain unsupported; they do not return fabricated successful data.
+Vendor Feature report `0xFE` sets the VHF descriptor's maximum to 128 bytes.
+Requests for unimplemented factory, pairing, or authentication operations fail.
 
 Calibration is synthetic and consistent with our emitted motion samples:
 zero bias, 16 gyro counts per degree/second, and 8192 accelerometer counts per g.
@@ -35,9 +34,10 @@ carries the hardware `08 25 00` bytes after the client MAC. Dying Light's
 libScePad 1.0.4.1 only reverses the six MAC octets, but later Sony PC libraries
 overlay `ReportFeatureInMacAll` on the same 16-byte USB reply.
 
-Successful feature reads clear the caller's remaining capacity. VHF can reuse a
-report buffer, so copying only the short feature payload leaves stale bytes in
-larger HID requests. Invalid or short requests leave the buffer untouched.
+Successful feature reads clear padding up to the advertised feature capacity.
+VHF can reuse a report buffer, so copying only the short feature payload leaves
+stale bytes in larger HID requests. Invalid or short requests leave the buffer
+untouched.
 
 ## Validation
 

@@ -96,8 +96,9 @@ int main() {
     check(have_caps, "HID capabilities readable");
     if (have_caps) {
       std::printf("input=%u output=%u feature=%u\n", caps.InputReportByteLength, caps.OutputReportByteLength, caps.FeatureReportByteLength);
-      check(caps.InputReportByteLength == 64 && caps.OutputReportByteLength == 48 && caps.FeatureReportByteLength == 64,
-            "native USB DualSense report-size gate");
+      check(caps.InputReportByteLength == 64 && caps.OutputReportByteLength == 48,
+            "native USB DualSense input and output sizes");
+      check(caps.FeatureReportByteLength == 128, "virtual USB DualSense feature capacity is 128 bytes");
       std::vector<HIDP_VALUE_CAPS> values(caps.NumberFeatureValueCaps);
       auto count = caps.NumberFeatureValueCaps;
       bool firmware_usage = false, usb_marker = false, calibration_usage = false, pairing_usage = false, control_usage = false;
@@ -124,6 +125,7 @@ int main() {
     check(HidD_GetFeature(handle, firmware.data(), static_cast<ULONG>(firmware.size())) &&
           (firmware[28] | (firmware[29] << 8) | (firmware[30] << 16) | (firmware[31] << 24)) >= 0x1003e, "native USB DualSense firmware gate");
     check((firmware[44] | (firmware[45] << 8)) >= 0x0390, "libScePad DualSense update version gate");
+    check((firmware[44] | (firmware[45] << 8)) >= 0x0630, "Steam DualSense update version gate");
     std::array<unsigned char, 48> command {}; command[0] = 8; command[1] = 2;
     check(HidD_SetFeature(handle, command.data(), static_cast<ULONG>(command.size())), "native USB sensor initialization");
     std::array<unsigned char, 41> calibration {}; calibration[0] = 5;

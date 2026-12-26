@@ -11,6 +11,10 @@ param(
 
     [string] $PackageDir,
 
+    # The existing virtual VHF identity defaults to 0/0; overrides are 16-bit values.
+    [uint16] $KeyboardMouseVendorId = 0,
+    [uint16] $KeyboardMouseProductId = 0,
+
     [ValidateSet('LocalTest', 'Release')]
     [string] $SigningMode = 'LocalTest',
 
@@ -26,6 +30,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
 
 function Resolve-DriverVer {
     param(
@@ -174,6 +179,7 @@ function Get-DriverProjectOverrides {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $driverProject = Join-Path $repoRoot 'driver/VibeshineVhfGamepad.vcxproj'
+$mapperProject = Join-Path $repoRoot 'driver/mouse_mapper/VibeshineVhfMouseMapper.vcxproj'
 $deviceSetupProject = Join-Path $repoRoot 'tools/device_setup/VibeshineVhfGamepadDeviceSetup.vcxproj'
 $driverVer = Resolve-DriverVer -ExplicitDriverVer $DriverVer -RepositoryRoot $repoRoot
 $msbuild = Resolve-MSBuild -ExplicitPath $MSBuildPath
@@ -186,15 +192,16 @@ if ([string]::IsNullOrWhiteSpace($PackageDir)) {
 $kitVersion = '10.0.26100.0'
 $driverOverrides = Get-DriverProjectOverrides -MSBuildPath $msbuild -Platform $Platform -KitVersion $kitVersion
 
-foreach ($project in @($driverProject, $deviceSetupProject)) {
+foreach ($project in @($driverProject, $mapperProject, $deviceSetupProject)) {
     if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
         throw "Build project is missing: $project"
     }
-    # Only the UMDF driver project goes through the WDK toolset, so only it
+    # Both driver projects go through WDK toolsets, so each
     # needs the host-compatibility overrides.
     $projectArguments = @($project, '/t:Build', "/p:Configuration=$Configuration", "/p:Platform=$Platform", '/m')
-    if ($project -eq $driverProject) {
+    if ($project -ne $deviceSetupProject) {
         $projectArguments += $driverOverrides
+        $projectArguments += @("/p:LvgKeyboardMouseVendorId=$KeyboardMouseVendorId", "/p:LvgKeyboardMouseProductId=$KeyboardMouseProductId")
     }
     & $msbuild @projectArguments
     if ($LASTEXITCODE -ne 0) {
@@ -202,6 +209,8 @@ foreach ($project in @($driverProject, $deviceSetupProject)) {
     }
 }
 
+$mapper = Join-Path $repoRoot "build/$Platform/$Configuration/VibeshineVhfMouseMapper.sys"
+if (-not (Test-Path -LiteralPath $mapper -PathType Leaf)) { throw "Mouse mapper SYS is missing: $mapper" }
 $driver = Join-Path $repoRoot "build/$Platform/$Configuration/VibeshineVhfGamepad.dll"
 $deviceSetup = Join-Path $repoRoot "build/$Platform/$Configuration/VibeshineVhfGamepadDeviceSetup.exe"
 if (-not (Test-Path -LiteralPath $driver -PathType Leaf)) {
@@ -218,6 +227,8 @@ $prepareParameters = @{
     OutputDir = $PackageDir
     Configuration = $Configuration
     SigningMode = $SigningMode
+    KeyboardMouseVendorId = $KeyboardMouseVendorId
+    KeyboardMouseProductId = $KeyboardMouseProductId
 }
 if (-not [string]::IsNullOrWhiteSpace($InfVerifPath)) {
     $prepareParameters.InfVerifPath = $InfVerifPath

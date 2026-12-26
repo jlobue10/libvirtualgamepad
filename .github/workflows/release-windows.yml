@@ -40,6 +40,9 @@ jobs:
       - name: Validate case-sensitive release layout
         run: ./tools/tests/test-release-package-case.ps1
 
+      - name: Validate unsigned mapper package contracts
+        run: ./tools/tests/test-mouse-mapper-package.ps1
+
       - name: Resolve hosted MSBuild
         id: msbuild
         run: |
